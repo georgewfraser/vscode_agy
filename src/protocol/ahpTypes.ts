@@ -210,6 +210,9 @@ export const enum ActionType {
   ChatIsReadChanged = 'chat/isReadChanged',
   ChatIsArchivedChanged = 'chat/isArchivedChanged',
   ChatConfigChanged = 'chat/configChanged',
+  ChatInputRequested = 'chat/inputRequested',
+  ChatInputAnswerChanged = 'chat/inputAnswerChanged',
+  ChatInputCompleted = 'chat/inputCompleted',
   ChatPendingMessageSet = 'chat/pendingMessageSet',
   ChatPendingMessageRemoved = 'chat/pendingMessageRemoved',
 }
@@ -351,13 +354,127 @@ export interface ToolCallState {
   _meta?: Record<string, unknown>;
 }
 
-export interface SessionInputRequest {
+export const enum ChatInputResponseKind {
+  Accept = 'accept',
+  Decline = 'decline',
+  Cancel = 'cancel',
+}
+
+export const enum ChatInputQuestionKind {
+  Text = 'text',
+  Number = 'number',
+  Integer = 'integer',
+  Boolean = 'boolean',
+  SingleSelect = 'single-select',
+  MultiSelect = 'multi-select',
+}
+
+export const enum ChatInputAnswerValueKind {
+  Text = 'text',
+  Number = 'number',
+  Boolean = 'boolean',
+  Selected = 'selected',
+  SelectedMany = 'selected-many',
+}
+
+export const enum ChatInputAnswerState {
+  Draft = 'draft',
+  Submitted = 'submitted',
+  Skipped = 'skipped',
+}
+
+export interface ChatInputOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface ChatInputQuestionBase {
+  id: string;
+  title?: string;
+  message: string;
+  required?: boolean;
+}
+
+export interface ChatInputTextQuestion extends ChatInputQuestionBase {
+  kind: ChatInputQuestionKind.Text;
+  defaultValue?: string;
+}
+
+export interface ChatInputSingleSelectQuestion extends ChatInputQuestionBase {
+  kind: ChatInputQuestionKind.SingleSelect;
+  options: ChatInputOption[];
+  allowFreeformInput?: boolean;
+}
+
+export interface ChatInputMultiSelectQuestion extends ChatInputQuestionBase {
+  kind: ChatInputQuestionKind.MultiSelect;
+  options: ChatInputOption[];
+  allowFreeformInput?: boolean;
+  min?: number;
+  max?: number;
+}
+
+export type ChatInputQuestion =
+  | ChatInputTextQuestion
+  | ChatInputSingleSelectQuestion
+  | ChatInputMultiSelectQuestion;
+
+export type ChatInputAnswerValue =
+  | { kind: ChatInputAnswerValueKind.Text; value: string }
+  | { kind: ChatInputAnswerValueKind.Number; value: number }
+  | { kind: ChatInputAnswerValueKind.Boolean; value: boolean }
+  | { kind: ChatInputAnswerValueKind.Selected; value: string; freeformValues?: string[] }
+  | { kind: ChatInputAnswerValueKind.SelectedMany; value: string[]; freeformValues?: string[] };
+
+export type ChatInputAnswer =
+  | { state: ChatInputAnswerState.Draft | ChatInputAnswerState.Submitted; value: ChatInputAnswerValue }
+  | { state: ChatInputAnswerState.Skipped; freeformValues?: string[] };
+
+export interface PlanReviewAction {
+  id: string;
+  label: string;
+  description?: string;
+  default?: boolean;
+  permissionLevel?: 'autopilot';
+}
+
+export interface PlanReviewSpec {
+  title: string;
+  content: string;
+  actions: PlanReviewAction[];
+  canProvideFeedback: boolean;
+  answerQuestionId: string;
+  planUri?: string;
+}
+
+export interface ChatInputRequest {
+  id: string;
+  message?: string;
+  url?: AhpUri;
+  questions?: ChatInputQuestion[];
+  answers?: Record<string, ChatInputAnswer>;
+  planReview?: PlanReviewSpec;
+  _meta?: Record<string, unknown>;
+}
+
+export interface SessionToolConfirmationRequest {
   id: string;
   kind: 'toolConfirmation';
   chat: AhpUri;
   turnId: string;
   toolCall: ToolCallState;
 }
+
+export interface SessionChatInputRequest {
+  id: string;
+  kind: 'chatInput';
+  chat: AhpUri;
+  request: ChatInputRequest;
+}
+
+export type SessionInputRequest = SessionToolConfirmationRequest | SessionChatInputRequest;
 
 export interface SessionConfigState {
   schema: ConfigSchema;
@@ -460,12 +577,19 @@ export interface SystemNotificationResponsePart {
   _meta?: Record<string, unknown>;
 }
 
+export interface InputRequestResponsePart {
+  kind: ResponsePartKind.InputRequest;
+  request: ChatInputRequest;
+  response?: ChatInputResponseKind;
+}
+
 export type ResponsePart =
   | MarkdownResponsePart
   | ReasoningResponsePart
   | ToolCallResponsePart
   | ErrorResponsePart
-  | SystemNotificationResponsePart;
+  | SystemNotificationResponsePart
+  | InputRequestResponsePart;
 
 export interface Turn {
   id: string;

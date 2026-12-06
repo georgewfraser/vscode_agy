@@ -5,14 +5,20 @@ import type { AntigravityExtensionStatus } from '../extension';
 import { AntigravityAgent } from '../antigravity/antigravityAgent';
 import { AhpWebSocketServer } from '../server/ahpServer';
 import {
+  buildAskQuestionInputRequest,
   createTurnMapState,
   finalizeTurnMapState,
+  formatInputAnswersForAgent,
   mapAcpPermissionRequest,
   mapAcpSessionUpdate,
 } from '../antigravity/eventMapper';
 import {
   ANTIGRAVITY_PROVIDER_ID,
   ActionType,
+  ChatInputAnswerState,
+  ChatInputAnswerValueKind,
+  ChatInputQuestionKind,
+  ChatInputResponseKind,
   MessageKind,
   ROOT_STATE_URI,
   buildDefaultChatUri,
@@ -78,6 +84,120 @@ suite('Antigravity Custom Agent Extension Test Suite', () => {
 
     const finalActions = finalizeTurnMapState(state);
     assert.ok(Array.isArray(finalActions));
+  });
+
+  test('eventMapper maps update_steps, plan updates, and ask_question to checklists and AHP ChatInputRequest', () => {
+    const state = createTurnMapState('turn-plan-q');
+
+    const stepsUpdate = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'steps-1',
+      name: 'update_steps',
+      status: 'completed',
+      args: {
+        steps: [
+          { title: 'Inspect repository', status: 'done' },
+          { title: 'Ask user preference', status: 'in_progress' },
+          { title: 'Apply changes', status: 'pending' },
+        ],
+      },
+    });
+    const completeAction = stepsUpdate.actions.find((a) => a.type === ActionType.ChatToolCallComplete);
+    assert.ok(completeAction, 'update_steps should complete cleanly');
+    const result = completeAction.result as { pastTenseMessage: string; content: Array<{ text: string }> };
+    assert.ok(result.pastTenseMessage.includes('Plan (1/3) — Ask user preference'));
+    assert.ok(result.content[0].text.includes('✓ Inspect repository'));
+    assert.ok(result.content[0].text.includes('▸ Ask user preference (in progress)'));
+    assert.ok(result.content[0].text.includes('○ Apply changes'));
+
+    const planUpdate = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'plan',
+      entries: [
+        { content: 'Draft design', status: 'completed' },
+        { content: 'Verify build', status: 'in_progress' },
+      ],
+    });
+    assert.ok(planUpdate.actions.some((a) => a.type === ActionType.ChatToolCallContentChanged));
+    assert.strictEqual(planUpdate.activity, 'Verify build');
+
+    const askUpdate = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'ask-1',
+      name: 'ask_question',
+      status: 'in_progress',
+      args: {
+        questions: [
+          {
+            question: 'Which color do you prefer?',
+            options: ['(Recommended) Blue', 'Red'],
+            is_multi_select: false,
+          },
+          {
+            question: 'Select target platforms',
+            options: ['macOS', 'Linux', 'Windows'],
+            is_multi_select: true,
+          },
+        ],
+      },
+    });
+    assert.strictEqual(askUpdate.actions.length, 0, 'ask_question should not emit a generic tool call');
+    assert.ok(state.pendingQuestions, 'ask_question should be captured on turn state');
+    assert.strictEqual(state.pendingQuestions.questions.length, 2);
+
+    // Duplicate plain-text fallback markdown after ask_question should be suppressed
+    const suppressed = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '\nWhich color do you prefer?\n- [1] Blue\n- [2] Red\n' },
+    });
+    assert.strictEqual(suppressed.actions.length, 0);
+
+    // Once handled and reset for the follow-up round, a completed update for the same toolCallId
+    // must NOT re-trigger pendingQuestions or suppress the final answer markdown.
+    state.handledQuestionToolCallIds.add('ask-1');
+    state.pendingQuestions = undefined;
+    state.suppressPostQuestionMarkdown = false;
+    mapAcpSessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'ask-1',
+      name: 'ask_question',
+      status: 'completed',
+      args: { questions: [{ question: 'Which color do you prefer?', options: ['Blue', 'Red'] }] },
+    });
+    assert.strictEqual(state.pendingQuestions, undefined);
+    assert.strictEqual(state.suppressPostQuestionMarkdown, false);
+
+    const inputReq = buildAskQuestionInputRequest('req-1', [
+      { question: 'Which color do you prefer?', options: ['(Recommended) Blue', 'Red'], isMultiSelect: false },
+      { question: 'Select target platforms', options: ['macOS', 'Linux', 'Windows'], isMultiSelect: true },
+    ]);
+    assert.strictEqual(inputReq.questions?.length, 2);
+    assert.strictEqual(inputReq.questions?.[0].kind, ChatInputQuestionKind.SingleSelect);
+    assert.strictEqual(inputReq.questions?.[1].kind, ChatInputQuestionKind.MultiSelect);
+    if (inputReq.questions?.[0].kind === ChatInputQuestionKind.SingleSelect) {
+      assert.strictEqual(inputReq.questions[0].options[0].label, 'Blue');
+      assert.strictEqual(inputReq.questions[0].options[0].recommended, true);
+      assert.strictEqual(inputReq.questions[0].allowFreeformInput, true);
+    }
+
+    const answerText = formatInputAnswersForAgent(
+      [
+        { question: 'Which color do you prefer?', options: ['(Recommended) Blue', 'Red'], isMultiSelect: false },
+        { question: 'Select target platforms', options: ['macOS', 'Linux', 'Windows'], isMultiSelect: true },
+      ],
+      ChatInputResponseKind.Accept,
+      {
+        q_0: {
+          state: ChatInputAnswerState.Submitted,
+          value: { kind: ChatInputAnswerValueKind.Selected, value: 'Blue' },
+        },
+        q_1: {
+          state: ChatInputAnswerState.Submitted,
+          value: { kind: ChatInputAnswerValueKind.SelectedMany, value: ['macOS', 'Linux'] },
+        },
+      },
+    );
+    assert.ok(answerText?.includes('Answer: Blue'));
+    assert.ok(answerText?.includes('Answer: macOS, Linux'));
   });
 
   test('Extension activates, discovers Antigravity models, and registers remoteAgentHost with VS Code Insiders', async function () {

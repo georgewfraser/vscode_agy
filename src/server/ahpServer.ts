@@ -8,6 +8,7 @@ import {
   ANTIGRAVITY_PROVIDER_ID,
   ActionType,
   AhpErrorCode,
+  ChatInputResponseKind,
   ChatInteractivity,
   ChatOriginKind,
   JsonRpcErrorCode,
@@ -24,9 +25,12 @@ import {
   type ActionEnvelope,
   type ActionOrigin,
   type AhpUri,
+  type ChatInputAnswer,
+  type ChatInputRequest,
   type ChatState,
   type ChatSummary,
   type ConfirmationOption,
+  type InputRequestResponsePart,
   type JsonRpcMessage,
   type JsonRpcRequest,
   type Message,
@@ -45,6 +49,9 @@ import {
   AntigravityAgent,
   fsPathToUri,
   uriToFsPath,
+  type AgentConfigChangedEvent,
+  type AgentInputClearedEvent,
+  type AgentInputRequestedEvent,
   type AgentPermissionClearedEvent,
   type AgentPermissionNeededEvent,
   type AgentProgressEvent,
@@ -259,6 +266,18 @@ export class AhpWebSocketServer {
 
     this._agent.on('permissionCleared', (event: AgentPermissionClearedEvent) => {
       this._handlePermissionCleared(event);
+    });
+
+    this._agent.on('inputRequested', (event: AgentInputRequestedEvent) => {
+      this._handleInputRequested(event);
+    });
+
+    this._agent.on('inputCleared', (event: AgentInputClearedEvent) => {
+      this._handleInputCleared(event);
+    });
+
+    this._agent.on('configChanged', (event: AgentConfigChangedEvent) => {
+      this._handleAgentConfigChanged(event);
     });
   }
 
@@ -820,6 +839,30 @@ export class AhpWebSocketServer {
         return;
       }
 
+      case ActionType.ChatInputAnswerChanged: {
+        this._applyChatActionToState(chat, action);
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatInputCompleted: {
+        const requestId = typeof action.requestId === 'string' ? action.requestId : '';
+        const response = (action.response as ChatInputResponseKind | undefined) ?? ChatInputResponseKind.Cancel;
+
+        this._applyChatActionToState(chat, action);
+        this._broadcastAction(channel, action, origin);
+
+        if (requestId) {
+          const part = chat.activeTurn?.responseParts.find(
+            (p): p is InputRequestResponsePart =>
+              p.kind === ResponsePartKind.InputRequest && p.request.id === requestId,
+          );
+          const mergedAnswers = part?.request.answers ?? (action.answers as Record<string, ChatInputAnswer> | undefined);
+          this._agent.respondToInputRequest(requestId, response, mergedAnswers);
+        }
+        return;
+      }
+
       case ActionType.ChatConfigChanged: {
         const key = typeof action.key === 'string' ? action.key : undefined;
         if (key) {
@@ -950,10 +993,88 @@ export class AhpWebSocketServer {
 
     this._broadcastAction(session.resource, {
       type: ActionType.SessionInputNeededSet,
-      input: inputRequest,
+      request: inputRequest,
     });
     this._syncChatSummaryInSession(session, chat);
     this._touchSessionSummary(session, { status: session.state.status });
+  }
+
+  private _handleInputRequested(event: AgentInputRequestedEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    const chat = session?.chats.get(event.chatUri);
+    if (!session || !chat) {
+      return;
+    }
+
+    chat.status = replaceActivity(chat.status, SessionStatus.InputNeeded);
+    session.state.status = replaceActivity(session.state.status, SessionStatus.InputNeeded);
+
+    const inputRequest = {
+      id: `input:${event.request.id}`,
+      kind: 'chatInput' as const,
+      chat: event.chatUri,
+      request: event.request,
+    };
+
+    session.state.inputNeeded = [
+      ...(session.state.inputNeeded ?? []).filter((r) => r.id !== inputRequest.id),
+      inputRequest,
+    ];
+
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededSet,
+      request: inputRequest,
+    });
+    this._syncChatSummaryInSession(session, chat);
+    this._touchSessionSummary(session, { status: session.state.status });
+  }
+
+  private _handleInputCleared(event: AgentInputClearedEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    if (!session) {
+      return;
+    }
+    const id = `input:${event.requestId}`;
+    session.state.inputNeeded = (session.state.inputNeeded ?? []).filter((r) => r.id !== id);
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededRemoved,
+      id,
+    });
+
+    if ((session.state.inputNeeded?.length ?? 0) === 0) {
+      const defaultChat = session.state.defaultChat
+        ? session.chats.get(session.state.defaultChat)
+        : undefined;
+      if (defaultChat?.activeTurn) {
+        defaultChat.status = replaceActivity(defaultChat.status, SessionStatus.InProgress);
+        session.state.status = replaceActivity(session.state.status, SessionStatus.InProgress);
+        this._syncChatSummaryInSession(session, defaultChat);
+        this._touchSessionSummary(session, { status: session.state.status });
+      }
+    }
+  }
+
+  private _handleAgentConfigChanged(event: AgentConfigChangedEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    const chat = session?.chats.get(event.chatUri);
+    if (!session || !chat) {
+      return;
+    }
+    if (session.state.config) {
+      session.state.config.values[event.key] = event.value;
+    }
+    chat.config = chat.config ?? { values: {} };
+    chat.config.values[event.key] = event.value;
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionConfigChanged,
+      key: event.key,
+      value: event.value,
+    });
+    this._broadcastAction(event.chatUri, {
+      type: ActionType.ChatConfigChanged,
+      key: event.key,
+      value: event.value,
+    });
   }
 
   private _handlePermissionCleared(event: AgentPermissionClearedEvent): void {
@@ -1053,6 +1174,76 @@ export class AhpWebSocketServer {
             ...(confirmed ? { confirmed } : {}),
           };
         }
+        break;
+      }
+
+      case ActionType.ChatInputRequested: {
+        const req = action.request as ChatInputRequest | undefined;
+        if (!req?.id) {
+          break;
+        }
+        const existingIdx = active.responseParts.findIndex(
+          (p) => p.kind === ResponsePartKind.InputRequest && p.request.id === req.id && p.response === undefined,
+        );
+        const part: InputRequestResponsePart = {
+          kind: ResponsePartKind.InputRequest,
+          request: req,
+        };
+        if (existingIdx >= 0) {
+          active.responseParts[existingIdx] = part;
+        } else {
+          active.responseParts.push(part);
+        }
+        break;
+      }
+
+      case ActionType.ChatInputAnswerChanged: {
+        const requestId = typeof action.requestId === 'string' ? action.requestId : undefined;
+        const questionId = typeof action.questionId === 'string' ? action.questionId : undefined;
+        if (!requestId || !questionId) {
+          break;
+        }
+        const part = active.responseParts.find(
+          (p): p is InputRequestResponsePart =>
+            p.kind === ResponsePartKind.InputRequest && p.request.id === requestId && p.response === undefined,
+        );
+        if (!part) {
+          break;
+        }
+        const answers = { ...(part.request.answers ?? {}) };
+        if (action.answer === undefined) {
+          delete answers[questionId];
+        } else {
+          answers[questionId] = action.answer as ChatInputAnswer;
+        }
+        part.request = {
+          ...part.request,
+          answers: Object.keys(answers).length > 0 ? answers : undefined,
+        };
+        break;
+      }
+
+      case ActionType.ChatInputCompleted: {
+        const requestId = typeof action.requestId === 'string' ? action.requestId : undefined;
+        if (!requestId) {
+          break;
+        }
+        const part = active.responseParts.find(
+          (p): p is InputRequestResponsePart =>
+            p.kind === ResponsePartKind.InputRequest && p.request.id === requestId && p.response === undefined,
+        );
+        if (!part) {
+          break;
+        }
+        const mergedAnswers = {
+          ...(part.request.answers ?? {}),
+          ...((action.answers as Record<string, ChatInputAnswer> | undefined) ?? {}),
+        };
+        part.request = {
+          ...part.request,
+          answers: Object.keys(mergedAnswers).length > 0 ? mergedAnswers : undefined,
+        };
+        part.response = (action.response as ChatInputResponseKind | undefined) ?? ChatInputResponseKind.Cancel;
         break;
       }
 

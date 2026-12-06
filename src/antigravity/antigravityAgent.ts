@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
@@ -8,12 +9,17 @@ import { promisify } from 'util';
 import {
   ANTIGRAVITY_PROVIDER_ID,
   ActionType,
+  ChatInputAnswerState,
+  ChatInputAnswerValueKind,
+  ChatInputResponseKind,
   MessageAttachmentKind,
   PolicyState,
   ResponsePartKind,
   ToolCallConfirmationReason,
   type AgentInfo,
   type AhpUri,
+  type ChatInputAnswer,
+  type ChatInputRequest,
   type ConfigSchema,
   type Message,
   type ModelSelection,
@@ -35,10 +41,13 @@ import {
   type AcpSessionUpdateParams,
 } from './acpClient';
 import {
+  buildAskQuestionInputRequest,
   createTurnMapState,
   finalizeTurnMapState,
+  formatInputAnswersForAgent,
   mapAcpPermissionRequest,
   mapAcpSessionUpdate,
+  resetTurnPromptSegment,
   type AntigravityTurnMapState,
 } from './eventMapper';
 
@@ -68,6 +77,15 @@ export interface PendingPermissionEntry {
   resolve(outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' }): void;
 }
 
+export interface PendingInputRequestEntry {
+  readonly requestId: string;
+  readonly sessionUri: AhpUri;
+  readonly chatUri: AhpUri;
+  readonly turnId: string;
+  readonly request: ChatInputRequest;
+  resolve(result: { response: ChatInputResponseKind; answers?: Record<string, ChatInputAnswer> }): void;
+}
+
 interface ActiveChatBinding {
   readonly sessionUri: AhpUri;
   readonly chatUri: AhpUri;
@@ -79,6 +97,7 @@ interface ActiveChatBinding {
   autoApprove: AntigravityAutoApproveLevel;
   activeTurn?: AntigravityTurnMapState;
   pendingPermission?: PendingPermissionEntry;
+  pendingInput?: PendingInputRequestEntry;
 }
 
 export interface AgentProgressEvent {
@@ -100,6 +119,25 @@ export interface AgentPermissionNeededEvent {
 export interface AgentPermissionClearedEvent {
   readonly sessionUri: AhpUri;
   readonly toolCallId: string;
+}
+
+export interface AgentInputRequestedEvent {
+  readonly sessionUri: AhpUri;
+  readonly chatUri: AhpUri;
+  readonly turnId: string;
+  readonly request: ChatInputRequest;
+}
+
+export interface AgentInputClearedEvent {
+  readonly sessionUri: AhpUri;
+  readonly requestId: string;
+}
+
+export interface AgentConfigChangedEvent {
+  readonly sessionUri: AhpUri;
+  readonly chatUri: AhpUri;
+  readonly key: string;
+  readonly value: unknown;
 }
 
 export const ANTIGRAVITY_MODE_CONFIG_KEY = 'mode';
@@ -202,6 +240,7 @@ export class AntigravityAgent extends EventEmitter {
   private readonly _bindingsByChat = new Map<AhpUri, ActiveChatBinding>();
   private readonly _bindingsByAcpSession = new Map<string, ActiveChatBinding>();
   private readonly _pendingPermissions = new Map<string, PendingPermissionEntry>();
+  private readonly _pendingInputs = new Map<string, PendingInputRequestEntry>();
 
   constructor(
     private _config: AntigravityAgentConfig,
@@ -464,30 +503,157 @@ export class AntigravityAgent extends EventEmitter {
     const mapState = createTurnMapState(options.turnId);
     binding.activeTurn = mapState;
 
-    const promptBlocks = await this._buildPromptBlocks(options.message);
+    let nextPromptBlocks = await this._buildPromptBlocks(options.message);
+    let lastResult: AcpPromptResult | undefined;
+    let cancelledByUser = false;
+    const MAX_INTERACTIVE_ROUNDS = 8;
 
     try {
-      const result = await client.request<AcpPromptResult>('session/prompt', {
-        sessionId: binding.acpSessionId,
-        prompt: promptBlocks,
-      });
+      for (let round = 0; round < MAX_INTERACTIVE_ROUNDS; round++) {
+        if (round > 0) {
+          resetTurnPromptSegment(mapState);
+        }
+
+        lastResult = await client.request<AcpPromptResult>('session/prompt', {
+          sessionId: binding.acpSessionId,
+          prompt: nextPromptBlocks,
+        });
+
+        if (lastResult?.stopReason === 'cancelled') {
+          cancelledByUser = true;
+          break;
+        }
+
+        // 1. If Antigravity called `ask_question`, present VS Code's native interactive Question Carousel
+        //    and feed the user's answer right back into the same turn.
+        if (mapState.pendingQuestions && mapState.pendingQuestions.questions.length > 0) {
+          const captured = mapState.pendingQuestions;
+          mapState.handledQuestionToolCallIds.add(captured.toolCallId);
+          mapState.pendingQuestions = undefined;
+          const requestId = `ask-${crypto.randomUUID()}`;
+          const inputReq = buildAskQuestionInputRequest(requestId, captured.questions);
+          const inputResult = await this._awaitChatInputRequest(binding, options.turnId, inputReq);
+          const answerText = formatInputAnswersForAgent(
+            captured.questions,
+            inputResult.response,
+            inputResult.answers,
+          );
+          if (!answerText) {
+            if (inputResult.response === ChatInputResponseKind.Cancel) {
+              cancelledByUser = true;
+            }
+            break;
+          }
+          nextPromptBlocks = [{ type: 'text', text: answerText }];
+          continue;
+        }
+
+        // 2. If in Plan Mode and Antigravity produced a plan, present VS Code's native Plan Review card
+        //    with "Implement Plan" / "Approve Plan Only" / revision feedback actions.
+        const planContent = mapState.accumulatedMarkdown.trim();
+        if (binding.sessionMode === 'plan' && planContent.length > 0) {
+          const requestId = `plan-review-${crypto.randomUUID()}`;
+          const answerQuestionId = 'planAction';
+          const planReviewReq: ChatInputRequest = {
+            id: requestId,
+            planReview: {
+              title: 'Review Plan',
+              content: planContent,
+              canProvideFeedback: true,
+              answerQuestionId,
+              actions: [
+                {
+                  id: 'interactive',
+                  label: 'Implement Plan',
+                  description: 'Switch to Interactive mode and implement this plan.',
+                  default: true,
+                },
+                {
+                  id: 'exit_only',
+                  label: 'Approve Plan Only',
+                  description: 'Approve the plan without executing it.',
+                },
+              ],
+            },
+            _meta: { purpose: 'planReview' },
+          };
+
+          const reviewResult = await this._awaitChatInputRequest(binding, options.turnId, planReviewReq);
+          if (reviewResult.response !== ChatInputResponseKind.Accept) {
+            if (reviewResult.response === ChatInputResponseKind.Cancel) {
+              cancelledByUser = true;
+            }
+            break;
+          }
+
+          const actionAns = reviewResult.answers?.[answerQuestionId];
+          let actionId: string | undefined;
+          let feedback: string | undefined;
+          if (actionAns && actionAns.state !== ChatInputAnswerState.Skipped) {
+            if (actionAns.value.kind === ChatInputAnswerValueKind.Selected) {
+              actionId = actionAns.value.value;
+              feedback = actionAns.value.freeformValues?.find((v) => v.trim().length > 0)?.trim();
+            } else if (actionAns.value.kind === ChatInputAnswerValueKind.Text) {
+              feedback = actionAns.value.value.trim();
+            }
+          }
+
+          if (actionId === 'exit_only') {
+            break;
+          }
+
+          if (actionId === 'interactive') {
+            binding.sessionMode = 'interactive';
+            const nextAcpMode = this._resolveAcpModeId(binding.sessionMode, binding.autoApprove);
+            if (nextAcpMode !== binding.currentModeId) {
+              await this._applyMode(client, binding.acpSessionId, nextAcpMode);
+              binding.currentModeId = nextAcpMode;
+            }
+            this.emit('configChanged', {
+              sessionUri: binding.sessionUri,
+              chatUri: binding.chatUri,
+              key: ANTIGRAVITY_MODE_CONFIG_KEY,
+              value: 'interactive',
+            } satisfies AgentConfigChangedEvent);
+            const implementPrompt = feedback
+              ? `Proceed with implementing the approved plan, incorporating this feedback:\n\n${feedback}`
+              : 'Proceed with implementing the approved plan.';
+            nextPromptBlocks = [{ type: 'text', text: implementPrompt }];
+            continue;
+          }
+
+          if (feedback) {
+            nextPromptBlocks = [
+              {
+                type: 'text',
+                text: `Please revise the plan based on this feedback:\n\n${feedback}`,
+              },
+            ];
+            continue;
+          }
+
+          break;
+        }
+
+        break;
+      }
 
       const finalActions = finalizeTurnMapState(mapState);
-      if (result?.usage) {
+      if (lastResult?.usage) {
         finalActions.push({
           type: ActionType.ChatUsage,
           turnId: options.turnId,
           usage: {
-            inputTokens: result.usage.inputTokens,
-            outputTokens: result.usage.outputTokens,
-            cacheReadTokens: result.usage.cachedReadTokens,
+            inputTokens: lastResult.usage.inputTokens,
+            outputTokens: lastResult.usage.outputTokens,
+            cacheReadTokens: lastResult.usage.cachedReadTokens,
             model: binding.currentModelId,
           },
         });
       }
 
       const duration = Math.max(0, Date.now() - mapState.startedAtMs);
-      if (result?.stopReason === 'cancelled') {
+      if (cancelledByUser || lastResult?.stopReason === 'cancelled') {
         finalActions.push({
           type: ActionType.ChatTurnCancelled,
           turnId: options.turnId,
@@ -548,9 +714,94 @@ export class AntigravityAgent extends EventEmitter {
       } satisfies AgentPermissionClearedEvent);
       binding.pendingPermission = undefined;
     }
+    if (binding.pendingInput) {
+      const pending = binding.pendingInput;
+      this._pendingInputs.delete(pending.requestId);
+      binding.pendingInput = undefined;
+      this.emit('progress', {
+        sessionUri: binding.sessionUri,
+        chatUri: binding.chatUri,
+        actions: [
+          {
+            type: ActionType.ChatInputCompleted,
+            requestId: pending.requestId,
+            response: ChatInputResponseKind.Cancel,
+          },
+        ],
+        activity: null,
+      } satisfies AgentProgressEvent);
+      this.emit('inputCleared', {
+        sessionUri: binding.sessionUri,
+        requestId: pending.requestId,
+      } satisfies AgentInputClearedEvent);
+      pending.resolve({ response: ChatInputResponseKind.Cancel });
+    }
     if (this._client && !this._client.isDisposed) {
       this._client.notify('session/cancel', { sessionId: binding.acpSessionId });
     }
+  }
+
+  respondToInputRequest(
+    requestId: string,
+    response: ChatInputResponseKind,
+    answers?: Record<string, ChatInputAnswer>,
+  ): boolean {
+    const pending = this._pendingInputs.get(requestId);
+    if (!pending) {
+      return false;
+    }
+    this._pendingInputs.delete(requestId);
+
+    const binding = this._bindingsByChat.get(pending.chatUri);
+    if (binding?.pendingInput?.requestId === requestId) {
+      binding.pendingInput = undefined;
+    }
+
+    this.emit('inputCleared', {
+      sessionUri: pending.sessionUri,
+      requestId,
+    } satisfies AgentInputClearedEvent);
+
+    pending.resolve({ response, answers });
+    return true;
+  }
+
+  private async _awaitChatInputRequest(
+    binding: ActiveChatBinding,
+    turnId: string,
+    request: ChatInputRequest,
+  ): Promise<{ response: ChatInputResponseKind; answers?: Record<string, ChatInputAnswer> }> {
+    this.emit('progress', {
+      sessionUri: binding.sessionUri,
+      chatUri: binding.chatUri,
+      actions: [
+        {
+          type: ActionType.ChatInputRequested,
+          request,
+        },
+      ],
+      activity: request.planReview ? 'Waiting for plan review…' : 'Waiting for your answer…',
+    } satisfies AgentProgressEvent);
+
+    this.emit('inputRequested', {
+      sessionUri: binding.sessionUri,
+      chatUri: binding.chatUri,
+      turnId,
+      request,
+    } satisfies AgentInputRequestedEvent);
+
+    return new Promise((resolve) => {
+      const entry: PendingInputRequestEntry = {
+        requestId: request.id,
+        sessionUri: binding.sessionUri,
+        chatUri: binding.chatUri,
+        turnId,
+        request,
+        resolve,
+      };
+      this._pendingInputs.set(request.id, entry);
+      binding.pendingInput = entry;
+    });
   }
 
   respondToPermission(
@@ -623,6 +874,10 @@ export class AntigravityAgent extends EventEmitter {
       pending.resolve({ outcome: 'cancelled' });
     }
     this._pendingPermissions.clear();
+    for (const [, pending] of this._pendingInputs) {
+      pending.resolve({ response: ChatInputResponseKind.Cancel });
+    }
+    this._pendingInputs.clear();
     this._bindingsByChat.clear();
     this._bindingsByAcpSession.clear();
     this._client?.dispose();
