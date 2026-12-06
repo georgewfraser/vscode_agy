@@ -1,0 +1,126 @@
+{
+  "name": "vscode-antigravity-agent",
+  "displayName": "Antigravity Agent",
+  "description": "Enables Google Antigravity as a custom agent in VS Code Insiders Agents view and Chat using the Agent Host Protocol",
+  "version": "0.1.0",
+  "publisher": "local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/georgewfraser/vscode_agy.git"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Chat",
+    "AI"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "enabledApiProposals": [
+    "remoteAgentHost"
+  ],
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
+  },
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "antigravity-agent.status",
+        "title": "Show Status",
+        "category": "Antigravity Agent"
+      },
+      {
+        "command": "antigravity-agent.showLogs",
+        "title": "Show Logs",
+        "category": "Antigravity Agent"
+      },
+      {
+        "command": "antigravity-agent.restart",
+        "title": "Restart Agent Host",
+        "category": "Antigravity Agent"
+      }
+    ],
+    "configuration": {
+      "title": "Antigravity Agent",
+      "properties": {
+        "antigravityAgent.cliExecutable": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "scope": "application",
+          "description": "Path to the Antigravity CLI (`agy`) executable. When null, auto-discovers `~/.gemini/bin/agy` and `PATH`."
+        },
+        "antigravityAgent.hostName": {
+          "type": "string",
+          "default": "Antigravity",
+          "scope": "application",
+          "description": "Display name of the Antigravity agent host in VS Code Insiders Agents view."
+        },
+        "antigravityAgent.port": {
+          "type": "integer",
+          "default": 48732,
+          "minimum": 0,
+          "maximum": 65535,
+          "scope": "application",
+          "description": "Loopback TCP port for the local Antigravity Agent Host WebSocket server (0 picks an ephemeral port; falls back to an ephemeral port if already in use)."
+        },
+        "antigravityAgent.defaultMode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "accept-edits",
+            "auto",
+            "plan"
+          ],
+          "default": "default",
+          "description": "Default Antigravity execution mode for new sessions."
+        },
+        "antigravityAgent.sandbox": {
+          "type": "boolean",
+          "default": false,
+          "description": "Launch `agy acp` with `--sandbox` enabled for OS-level command containment."
+        },
+        "antigravityAgent.dangerouslySkipPermissions": {
+          "type": "boolean",
+          "default": false,
+          "description": "Launch `agy acp` with `--dangerously-skip-permissions` to auto-approve all tool permission requests."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "package": "npm run check-types && node esbuild.js --production",
+    "package:vsix": "node scripts/install-vscode.mjs --package-only",
+    "install:insiders": "node scripts/install-vscode.mjs",
+    "check-types": "tsc --noEmit",
+    "compile-tests": "tsc -p tsconfig.test.json --outDir out",
+    "pretest": "npm run compile && npm run compile-tests",
+    "test": "vscode-test"
+  },
+  "dependencies": {
+    "ws": "^8.19.0"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.100.0",
+    "@types/ws": "^8.18.1",
+    "@vscode/test-cli": "^0.0.10",
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.25.0",
+    "jsonc-parser": "^3.3.1",
+    "mocha": "^11.1.0",
+    "typescript": "^5.8.2"
+  }
+}

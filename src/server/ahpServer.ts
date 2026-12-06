@@ -1,0 +1,1403 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs/promises';
+import * as http from 'http';
+import * as path from 'path';
+import { pathToFileURL } from 'url';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  ActionType,
+  AhpErrorCode,
+  ChatInteractivity,
+  ChatOriginKind,
+  JsonRpcErrorCode,
+  ROOT_STATE_URI,
+  ResponsePartKind,
+  SessionLifecycle,
+  SessionStatus,
+  ToolCallCancellationReason,
+  ToolCallConfirmationReason,
+  ToolCallStatus,
+  TurnState,
+  buildDefaultChatUri,
+  negotiateProtocolVersion,
+  type ActionEnvelope,
+  type ActionOrigin,
+  type AhpUri,
+  type ChatState,
+  type ChatSummary,
+  type ConfirmationOption,
+  type JsonRpcMessage,
+  type JsonRpcRequest,
+  type Message,
+  type ProjectInfo,
+  type RootState,
+  type SessionState,
+  type SessionSummary,
+  type Snapshot,
+  type StateAction,
+  type ToolCallResult,
+  type ToolCallState,
+  type ToolResultContent,
+  type UsageInfo,
+} from '../protocol/ahpTypes';
+import {
+  AntigravityAgent,
+  fsPathToUri,
+  uriToFsPath,
+  type AgentPermissionClearedEvent,
+  type AgentPermissionNeededEvent,
+  type AgentProgressEvent,
+} from '../antigravity/antigravityAgent';
+import { mapPermissionOptions } from '../antigravity/eventMapper';
+
+/**
+ * Embedded Agent Host Protocol (AHP) 1.0.0 WebSocket server.
+ * Mirrors `WebSocketProtocolServer` + `ProtocolServerHandler` from `microsoft/vscode`.
+ */
+
+interface ConnectedClient {
+  readonly ws: WebSocket;
+  clientId: string;
+  initialized: boolean;
+  protocolVersion: string;
+  readonly subscriptions: Set<AhpUri>;
+}
+
+interface StoredSession {
+  readonly resource: AhpUri;
+  readonly createdAt: string;
+  modifiedAt: string;
+  readonly state: SessionState;
+  readonly chats: Map<AhpUri, ChatState>;
+}
+
+export interface AhpServerOptions {
+  readonly port: number;
+  readonly host?: string;
+  readonly connectionToken?: string;
+}
+
+const ACTIVITY_MASK =
+  SessionStatus.Idle |
+  SessionStatus.Error |
+  SessionStatus.InProgress |
+  SessionStatus.InputNeeded;
+
+function replaceActivity(current: SessionStatus, nextActivity: SessionStatus): SessionStatus {
+  const flags = current & ~ACTIVITY_MASK;
+  return (flags | nextActivity) as SessionStatus;
+}
+
+function setStatusFlag(current: SessionStatus, flag: SessionStatus, enabled: boolean): SessionStatus {
+  return (enabled ? current | flag : current & ~flag) as SessionStatus;
+}
+
+export class AhpWebSocketServer {
+  private _httpServer: http.Server | undefined;
+  private _wss: WebSocketServer | undefined;
+  private _boundPort: number | undefined;
+  private _serverSeq = 0;
+  private readonly _connectionToken: string;
+  private readonly _clients = new Set<ConnectedClient>();
+  private readonly _sessions = new Map<AhpUri, StoredSession>();
+  private readonly _chatToSession = new Map<AhpUri, AhpUri>();
+  private _disposed = false;
+
+  constructor(
+    private readonly _agent: AntigravityAgent,
+    private readonly _options: AhpServerOptions,
+    private readonly _log: (line: string) => void = () => {},
+  ) {
+    this._connectionToken =
+      _options.connectionToken ?? crypto.randomBytes(24).toString('base64url');
+    this._wireAgentEvents();
+  }
+
+  get connectionToken(): string {
+    return this._connectionToken;
+  }
+
+  get boundPort(): number | undefined {
+    return this._boundPort;
+  }
+
+  get address(): string | undefined {
+    if (this._boundPort === undefined) {
+      return undefined;
+    }
+    const host = this._options.host ?? '127.0.0.1';
+    return `ws://${host}:${this._boundPort}`;
+  }
+
+  get connectedClientCount(): number {
+    return this._clients.size;
+  }
+
+  async start(): Promise<string> {
+    const host = this._options.host ?? '127.0.0.1';
+
+    try {
+      await this._listenOn(host, this._options.port);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EADDRINUSE' && this._options.port !== 0) {
+        this._log(`[AhpServer] Port ${this._options.port} in use, falling back to ephemeral port`);
+        await this._listenOn(host, 0);
+      } else {
+        throw err;
+      }
+    }
+
+    const addr = this.address!;
+    this._log(`[AhpServer] Listening on ${addr}`);
+    return addr;
+  }
+
+  dispose(): void {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    for (const client of this._clients) {
+      try {
+        client.ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this._clients.clear();
+    try {
+      this._wss?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      this._httpServer?.close();
+    } catch {
+      // ignore
+    }
+    this._wss = undefined;
+    this._httpServer = undefined;
+  }
+
+  private _listenOn(host: string, port: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const httpServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('Antigravity Agent Host Protocol Server');
+      });
+
+      const wss = new WebSocketServer({
+        server: httpServer,
+        verifyClient: (info, cb) => {
+          try {
+            const url = new URL(info.req.url ?? '', 'http://127.0.0.1');
+            const token = url.searchParams.get('tkn');
+            if (this._connectionToken && token !== this._connectionToken) {
+              this._log('[AhpServer] Rejected WebSocket connection: invalid connection token');
+              cb(false, 403, 'Forbidden');
+              return;
+            }
+            cb(true);
+          } catch {
+            cb(false, 400, 'Bad Request');
+          }
+        },
+      });
+
+      wss.on('connection', (ws) => this._handleConnection(ws));
+      wss.on('error', (err) => {
+        // httpServer handles bind errors (e.g. EADDRINUSE fallback to ephemeral port);
+        // swallow duplicate forwarded errors on wss so Node doesn't crash with uncaught error.
+        this._log(`[AhpServer] WebSocketServer error: ${err.message}`);
+      });
+
+      const onError = (err: Error) => {
+        httpServer.off('listening', onListening);
+        try {
+          wss.close();
+          httpServer.close();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+
+      const onListening = () => {
+        httpServer.off('error', onError);
+        const addr = httpServer.address();
+        if (addr && typeof addr === 'object') {
+          this._boundPort = addr.port;
+        }
+        this._httpServer = httpServer;
+        this._wss = wss;
+        resolve();
+      };
+
+      httpServer.once('error', onError);
+      httpServer.once('listening', onListening);
+      httpServer.listen(port, host);
+    });
+  }
+
+  private _wireAgentEvents(): void {
+    this._agent.on('modelsChanged', () => {
+      this._broadcastAction(ROOT_STATE_URI, {
+        type: ActionType.RootAgentsChanged,
+        agents: [this._agent.getAgentInfo()],
+      });
+    });
+
+    this._agent.on('progress', (event: AgentProgressEvent) => {
+      this._handleAgentProgress(event);
+    });
+
+    this._agent.on('permissionNeeded', (event: AgentPermissionNeededEvent) => {
+      this._handlePermissionNeeded(event);
+    });
+
+    this._agent.on('permissionCleared', (event: AgentPermissionClearedEvent) => {
+      this._handlePermissionCleared(event);
+    });
+  }
+
+  private _handleConnection(ws: WebSocket): void {
+    const client: ConnectedClient = {
+      ws,
+      clientId: '',
+      initialized: false,
+      protocolVersion: '1.0.0',
+      subscriptions: new Set(),
+    };
+    this._clients.add(client);
+    this._log(`[AhpServer] Client connected (total=${this._clients.size})`);
+
+    ws.on('message', (data) => {
+      const text = typeof data === 'string' ? data : data.toString('utf-8');
+      let parsed: JsonRpcMessage;
+      try {
+        parsed = JSON.parse(text) as JsonRpcMessage;
+      } catch {
+        this._send(ws, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: JsonRpcErrorCode.ParseError, message: 'Parse error' },
+        });
+        return;
+      }
+      void this._handleMessage(client, parsed);
+    });
+
+    ws.on('close', () => {
+      this._clients.delete(client);
+      if (client.clientId) {
+        for (const [, session] of this._sessions) {
+          const idx = session.state.activeClients.findIndex((c) => c.clientId === client.clientId);
+          if (idx >= 0) {
+            session.state.activeClients.splice(idx, 1);
+            this._broadcastAction(session.resource, {
+              type: ActionType.SessionActiveClientRemoved,
+              clientId: client.clientId,
+            });
+          }
+        }
+      }
+      this._log(`[AhpServer] Client disconnected (clientId=${client.clientId || 'uninitialized'}, remaining=${this._clients.size})`);
+    });
+
+    ws.on('error', (err) => {
+      this._log(`[AhpServer] WebSocket error: ${err.message}`);
+    });
+  }
+
+  private async _handleMessage(client: ConnectedClient, msg: JsonRpcMessage): Promise<void> {
+    if (!('method' in msg) || typeof msg.method !== 'string') {
+      return;
+    }
+
+    const isRequest = 'id' in msg && msg.id !== undefined && msg.id !== null;
+    if (!isRequest) {
+      // Client -> Server notification
+      this._handleNotification(client, msg.method, msg.params);
+      return;
+    }
+
+    const req = msg as JsonRpcRequest;
+    try {
+      const result = await this._handleRequest(client, req.method, req.params);
+      this._send(client.ws, {
+        jsonrpc: '2.0',
+        id: req.id,
+        result,
+      });
+    } catch (err) {
+      const rpcErr =
+        err instanceof AhpRpcError
+          ? { code: err.code, message: err.message, ...(err.data !== undefined ? { data: err.data } : {}) }
+          : {
+              code: JsonRpcErrorCode.InternalError,
+              message: err instanceof Error ? err.message : String(err),
+            };
+      this._send(client.ws, {
+        jsonrpc: '2.0',
+        id: req.id,
+        error: rpcErr,
+      });
+    }
+  }
+
+  private _handleNotification(client: ConnectedClient, method: string, params: unknown): void {
+    const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+    if (method === 'unsubscribe') {
+      if (typeof p.channel === 'string') {
+        client.subscriptions.delete(p.channel);
+      }
+      return;
+    }
+    if (method === 'dispatchAction') {
+      const channel = typeof p.channel === 'string' ? p.channel : '';
+      const clientSeq = typeof p.clientSeq === 'number' ? p.clientSeq : 0;
+      const action = p.action as StateAction | undefined;
+      if (channel && action && typeof action.type === 'string') {
+        this._handleDispatchAction(client, channel, clientSeq, action);
+      }
+    }
+  }
+
+  private async _handleRequest(
+    client: ConnectedClient,
+    method: string,
+    params: unknown,
+  ): Promise<unknown> {
+    const p = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+
+    switch (method) {
+      case 'ping':
+        return null;
+
+      case 'initialize': {
+        const offered = Array.isArray(p.protocolVersions)
+          ? (p.protocolVersions as string[])
+          : ['1.0.0'];
+        const selected = negotiateProtocolVersion(offered);
+        if (!selected) {
+          throw new AhpRpcError(
+            AhpErrorCode.UnsupportedProtocolVersion,
+            'Unsupported protocol version',
+            { supportedVersions: ['1.0.0', '0.10.0', '0.9.0'] },
+          );
+        }
+        client.clientId = typeof p.clientId === 'string' ? p.clientId : crypto.randomUUID();
+        client.protocolVersion = selected;
+        client.initialized = true;
+
+        const snapshots: Snapshot[] = [];
+        const initialSubs = Array.isArray(p.initialSubscriptions)
+          ? (p.initialSubscriptions as string[])
+          : [];
+        for (const uri of initialSubs) {
+          client.subscriptions.add(uri);
+          const snap = this._buildSnapshot(uri);
+          if (snap) {
+            snapshots.push(snap);
+          }
+        }
+
+        return {
+          protocolVersion: selected,
+          serverSeq: this._serverSeq,
+          serverInfo: {
+            name: 'vscode-antigravity-agent',
+            title: 'Antigravity Agent Host',
+            version: '0.1.0',
+          },
+          environment: {
+            pathStyle: process.platform === 'win32' ? 'windows' : 'posix',
+          },
+          defaultDirectory: fsPathToUri(this._agent.defaultWorkingDirectory),
+          snapshots,
+        };
+      }
+
+      case 'reconnect': {
+        const subs = Array.isArray(p.subscriptions) ? (p.subscriptions as string[]) : [];
+        client.subscriptions.clear();
+        const snapshots: Snapshot[] = [];
+        for (const uri of subs) {
+          client.subscriptions.add(uri);
+          const snap = this._buildSnapshot(uri);
+          if (snap) {
+            snapshots.push(snap);
+          }
+        }
+        return {
+          type: 'snapshot',
+          snapshots,
+          serverSeq: this._serverSeq,
+        };
+      }
+
+      case 'subscribe': {
+        const channel = typeof p.channel === 'string' ? p.channel : '';
+        if (!channel) {
+          throw new AhpRpcError(JsonRpcErrorCode.InvalidParams, 'Missing channel');
+        }
+        client.subscriptions.add(channel);
+        const snapshot = this._buildSnapshot(channel);
+        if (!snapshot) {
+          throw new AhpRpcError(AhpErrorCode.SessionNotFound, `Unknown channel: ${channel}`);
+        }
+        // Ordinary delivery (no flowControl)
+        return { snapshot };
+      }
+
+      case 'listSessions': {
+        const items = [...this._sessions.values()]
+          .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt))
+          .map((s) => this._toSessionSummary(s));
+        return { items };
+      }
+
+      case 'resolveSessionConfig': {
+        const { schema, values } = this._agent.getSessionConfigSchema();
+        const incoming = p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : {};
+        return {
+          schema,
+          values: { ...values, ...incoming },
+        };
+      }
+
+      case 'sessionConfigCompletions':
+      case 'completions':
+        return { items: [] };
+
+      case 'authenticate':
+        return { authenticated: true };
+
+      case 'createSession': {
+        const sessionUri = typeof p.channel === 'string' ? p.channel : '';
+        const provider = typeof p.provider === 'string' ? p.provider : ANTIGRAVITY_PROVIDER_ID;
+        if (!sessionUri) {
+          throw new AhpRpcError(JsonRpcErrorCode.InvalidParams, 'Missing session channel');
+        }
+        if (provider !== ANTIGRAVITY_PROVIDER_ID) {
+          throw new AhpRpcError(AhpErrorCode.ProviderNotFound, `Unknown provider: ${provider}`);
+        }
+        if (this._sessions.has(sessionUri)) {
+          throw new AhpRpcError(AhpErrorCode.SessionAlreadyExists, `Session already exists: ${sessionUri}`);
+        }
+
+        const workingDirs = Array.isArray(p.workingDirectories)
+          ? (p.workingDirectories as string[])
+          : [fsPathToUri(this._agent.defaultWorkingDirectory)];
+        const primaryWorkingDir = workingDirs[0] ?? fsPathToUri(this._agent.defaultWorkingDirectory);
+        const cwdPath = uriToFsPath(primaryWorkingDir, this._agent.defaultWorkingDirectory);
+        const project: ProjectInfo = {
+          uri: fsPathToUri(cwdPath),
+          displayName: path.basename(cwdPath) || cwdPath,
+        };
+
+        const now = new Date().toISOString();
+        const defaultChatUri = buildDefaultChatUri(sessionUri);
+        const configBase = this._agent.getSessionConfigSchema();
+        const incomingConfig =
+          p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : {};
+        const mergedConfigValues = { ...configBase.values, ...incomingConfig };
+
+        const defaultChatState: ChatState = {
+          resource: defaultChatUri,
+          title: 'New Antigravity Session',
+          status: SessionStatus.Idle | SessionStatus.IsRead,
+          modifiedAt: now,
+          origin: { kind: ChatOriginKind.User },
+          movable: false,
+          interactivity: ChatInteractivity.Full,
+          workingDirectories: workingDirs,
+          config: { values: mergedConfigValues },
+          turns: [],
+        };
+
+        const activeClients =
+          p.activeClient && typeof p.activeClient === 'object'
+            ? [p.activeClient as SessionState['activeClients'][number]]
+            : [];
+
+        const sessionState: SessionState = {
+          provider: ANTIGRAVITY_PROVIDER_ID,
+          title: 'New Antigravity Session',
+          status: SessionStatus.Idle | SessionStatus.IsRead,
+          project,
+          workingDirectories: workingDirs,
+          lifecycle: SessionLifecycle.Ready,
+          activeClients,
+          chats: [this._toChatSummary(defaultChatState)],
+          defaultChat: defaultChatUri,
+          config: {
+            schema: configBase.schema,
+            values: mergedConfigValues,
+          },
+          inputNeeded: [],
+        };
+
+        const stored: StoredSession = {
+          resource: sessionUri,
+          createdAt: now,
+          modifiedAt: now,
+          state: sessionState,
+          chats: new Map([[defaultChatUri, defaultChatState]]),
+        };
+
+        // Eagerly create the backing Antigravity ACP session
+        await this._agent.createChatSession({
+          sessionUri,
+          chatUri: defaultChatUri,
+          workingDirectory: primaryWorkingDir,
+          config: mergedConfigValues,
+        });
+
+        this._sessions.set(sessionUri, stored);
+        this._chatToSession.set(defaultChatUri, sessionUri);
+
+        this._broadcastNotification(ROOT_STATE_URI, 'root/sessionAdded', {
+          channel: ROOT_STATE_URI,
+          summary: this._toSessionSummary(stored),
+        });
+        this._broadcastAction(ROOT_STATE_URI, {
+          type: ActionType.RootActiveSessionsChanged,
+          activeSessions: this._sessions.size,
+        });
+
+        return null;
+      }
+
+      case 'disposeSession': {
+        const sessionUri = typeof p.channel === 'string' ? p.channel : '';
+        const stored = this._sessions.get(sessionUri);
+        if (stored) {
+          for (const chatUri of stored.chats.keys()) {
+            await this._agent.disposeChatSession(chatUri);
+            this._chatToSession.delete(chatUri);
+          }
+          this._sessions.delete(sessionUri);
+          this._broadcastNotification(ROOT_STATE_URI, 'root/sessionRemoved', {
+            channel: ROOT_STATE_URI,
+            session: sessionUri,
+          });
+          this._broadcastAction(ROOT_STATE_URI, {
+            type: ActionType.RootActiveSessionsChanged,
+            activeSessions: this._sessions.size,
+          });
+        }
+        return null;
+      }
+
+      case 'fetchTurns':
+        return {};
+
+      // Local filesystem resource* commands for folder browsing & file previews
+      case 'resourceList':
+        return this._handleResourceList(p);
+      case 'resourceResolve':
+        return this._handleResourceResolve(p);
+      case 'resourceRead':
+        return this._handleResourceRead(p);
+      case 'resourceWrite':
+        return this._handleResourceWrite(p);
+      case 'resourceMkdir':
+        return this._handleResourceMkdir(p);
+      case 'resourceRequest':
+        return {};
+
+      default:
+        this._log(`[AhpServer] Unhandled RPC method: ${method}`);
+        throw new AhpRpcError(JsonRpcErrorCode.MethodNotFound, `Method not found: ${method}`);
+    }
+  }
+
+  private _handleDispatchAction(
+    client: ConnectedClient,
+    channel: AhpUri,
+    clientSeq: number,
+    action: StateAction,
+  ): void {
+    const origin: ActionOrigin = { clientId: client.clientId, clientSeq };
+
+    // Handle session-level actions
+    const session = this._sessions.get(channel);
+    if (session) {
+      switch (action.type) {
+        case ActionType.SessionActiveClientSet: {
+          const ac = action.activeClient as SessionState['activeClients'][number] | undefined;
+          if (ac?.clientId) {
+            const idx = session.state.activeClients.findIndex((c) => c.clientId === ac.clientId);
+            if (idx >= 0) {
+              session.state.activeClients[idx] = ac;
+            } else {
+              session.state.activeClients.push(ac);
+            }
+          }
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        case ActionType.SessionActiveClientRemoved: {
+          const cid = action.clientId as string | undefined;
+          if (cid) {
+            const idx = session.state.activeClients.findIndex((c) => c.clientId === cid);
+            if (idx >= 0) {
+              session.state.activeClients.splice(idx, 1);
+            }
+          }
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        case ActionType.SessionTitleChanged: {
+          if (typeof action.title === 'string') {
+            session.state.title = action.title;
+            const defaultChat = session.state.defaultChat
+              ? session.chats.get(session.state.defaultChat)
+              : undefined;
+            if (defaultChat) {
+              defaultChat.title = action.title;
+              this._syncChatSummaryInSession(session, defaultChat);
+            }
+            this._touchSessionSummary(session, { title: action.title });
+          }
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        case ActionType.SessionIsReadChanged: {
+          const isRead = Boolean(action.isRead);
+          session.state.status = setStatusFlag(session.state.status, SessionStatus.IsRead, isRead);
+          this._touchSessionSummary(session, { status: session.state.status });
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        case ActionType.SessionIsArchivedChanged: {
+          const isArchived = Boolean(action.isArchived);
+          session.state.status = setStatusFlag(
+            session.state.status,
+            SessionStatus.IsArchived,
+            isArchived,
+          );
+          this._touchSessionSummary(session, { status: session.state.status });
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        case ActionType.SessionConfigChanged: {
+          const key = typeof action.key === 'string' ? action.key : undefined;
+          if (key && session.state.config) {
+            session.state.config.values[key] = action.value;
+            if (session.state.defaultChat) {
+              void this._agent.setSessionConfig(session.state.defaultChat, key, action.value);
+            }
+          }
+          this._broadcastAction(channel, action, origin);
+          return;
+        }
+        default:
+          this._broadcastAction(channel, action, origin);
+          return;
+      }
+    }
+
+    // Handle chat-level actions
+    const ownerSessionUri = this._chatToSession.get(channel);
+    const ownerSession = ownerSessionUri ? this._sessions.get(ownerSessionUri) : undefined;
+    const chat = ownerSession?.chats.get(channel);
+    if (!ownerSession || !chat) {
+      this._broadcastAction(channel, action, origin, 'Unknown channel');
+      return;
+    }
+
+    switch (action.type) {
+      case ActionType.ChatTurnStarted: {
+        const turnId = typeof action.turnId === 'string' ? action.turnId : crypto.randomUUID();
+        const startedAt =
+          typeof action.startedAt === 'string' ? action.startedAt : new Date().toISOString();
+        const message = action.message as Message;
+
+        chat.activeTurn = {
+          id: turnId,
+          startedAt,
+          message,
+          responseParts: [],
+          usage: undefined,
+        };
+        chat.draft = undefined;
+        chat.status = replaceActivity(chat.status, SessionStatus.InProgress);
+        chat.activity = 'Thinking…';
+        chat.modifiedAt = new Date().toISOString();
+
+        // Set initial session title from first prompt if still default
+        if (chat.turns.length === 0 && ownerSession.state.title === 'New Antigravity Session') {
+          const preview = message.text.trim().replace(/\s+/g, ' ').slice(0, 64);
+          if (preview) {
+            chat.title = preview;
+            ownerSession.state.title = preview;
+          }
+        }
+
+        ownerSession.state.status = replaceActivity(ownerSession.state.status, SessionStatus.InProgress);
+        ownerSession.state.activity = chat.activity;
+        this._syncChatSummaryInSession(ownerSession, chat);
+
+        // Echo accepted action first
+        this._broadcastAction(channel, action, origin);
+        this._touchSessionSummary(ownerSession, {
+          title: ownerSession.state.title,
+          status: ownerSession.state.status,
+          activity: ownerSession.state.activity,
+        });
+
+        // Dispatch prompt to Antigravity ACP agent
+        void this._agent.sendMessage({
+          sessionUri: ownerSession.resource,
+          chatUri: channel,
+          turnId,
+          message,
+          workingDirectory: ownerSession.state.workingDirectories?.[0],
+          config: ownerSession.state.config?.values,
+        });
+        return;
+      }
+
+      case ActionType.ChatTurnCancelled: {
+        this._broadcastAction(channel, action, origin);
+        this._agent.cancelTurn(channel);
+        return;
+      }
+
+      case ActionType.ChatToolCallConfirmed: {
+        const toolCallId = typeof action.toolCallId === 'string' ? action.toolCallId : '';
+        const approved = Boolean(action.approved);
+        const selectedOptionId =
+          typeof action.selectedOptionId === 'string' ? action.selectedOptionId : undefined;
+
+        this._applyChatActionToState(chat, action);
+        this._broadcastAction(channel, action, origin);
+
+        if (toolCallId) {
+          this._agent.respondToPermission(toolCallId, approved, selectedOptionId);
+        }
+        return;
+      }
+
+      case ActionType.ChatDraftChanged: {
+        chat.draft = action.draft as Message | undefined;
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatIsReadChanged: {
+        chat.status = setStatusFlag(chat.status, SessionStatus.IsRead, Boolean(action.isRead));
+        ownerSession.state.status = setStatusFlag(
+          ownerSession.state.status,
+          SessionStatus.IsRead,
+          Boolean(action.isRead),
+        );
+        this._syncChatSummaryInSession(ownerSession, chat);
+        this._touchSessionSummary(ownerSession, { status: ownerSession.state.status });
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatIsArchivedChanged: {
+        chat.status = setStatusFlag(
+          chat.status,
+          SessionStatus.IsArchived,
+          Boolean(action.isArchived),
+        );
+        ownerSession.state.status = setStatusFlag(
+          ownerSession.state.status,
+          SessionStatus.IsArchived,
+          Boolean(action.isArchived),
+        );
+        this._syncChatSummaryInSession(ownerSession, chat);
+        this._touchSessionSummary(ownerSession, { status: ownerSession.state.status });
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatConfigChanged: {
+        const key = typeof action.key === 'string' ? action.key : undefined;
+        if (key) {
+          chat.config = chat.config ?? { values: {} };
+          chat.config.values[key] = action.value;
+          if (ownerSession.state.config) {
+            ownerSession.state.config.values[key] = action.value;
+          }
+          void this._agent.setSessionConfig(channel, key, action.value);
+        }
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      default:
+        this._broadcastAction(channel, action, origin);
+        return;
+    }
+  }
+
+  private _handleAgentProgress(event: AgentProgressEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    const chat = session?.chats.get(event.chatUri);
+    if (!session || !chat) {
+      return;
+    }
+
+    for (const action of event.actions) {
+      this._applyChatActionToState(chat, action);
+      this._broadcastAction(event.chatUri, action);
+    }
+
+    const summaryChanges: Partial<SessionSummary> = {};
+    let summaryDirty = false;
+
+    if (event.title && event.title !== session.state.title) {
+      session.state.title = event.title;
+      chat.title = event.title;
+      this._broadcastAction(session.resource, {
+        type: ActionType.SessionTitleChanged,
+        title: event.title,
+      });
+      summaryChanges.title = event.title;
+      summaryDirty = true;
+    }
+
+    if (event.activity !== undefined) {
+      const nextActivity = event.activity ?? undefined;
+      if (chat.activity !== nextActivity) {
+        chat.activity = nextActivity;
+        session.state.activity = nextActivity;
+        this._broadcastAction(event.chatUri, {
+          type: ActionType.ChatActivityChanged,
+          ...(nextActivity ? { activity: nextActivity } : {}),
+        });
+        summaryChanges.activity = nextActivity;
+        summaryDirty = true;
+      }
+    }
+
+    // Check if turn finished or errored
+    const terminalAction = event.actions.find(
+      (a) =>
+        a.type === ActionType.ChatTurnComplete ||
+        a.type === ActionType.ChatTurnCancelled ||
+        a.type === ActionType.ChatError,
+    );
+
+    if (terminalAction) {
+      const nextStatus =
+        terminalAction.type === ActionType.ChatError
+          ? SessionStatus.Error
+          : SessionStatus.Idle;
+      chat.status = replaceActivity(chat.status, nextStatus);
+      chat.activity = undefined;
+      session.state.status = replaceActivity(session.state.status, nextStatus);
+      session.state.activity = undefined;
+      summaryChanges.status = session.state.status;
+      summaryChanges.activity = undefined;
+      summaryDirty = true;
+    }
+
+    chat.modifiedAt = new Date().toISOString();
+    this._syncChatSummaryInSession(session, chat);
+
+    if (summaryDirty) {
+      this._touchSessionSummary(session, summaryChanges);
+    }
+  }
+
+  private _handlePermissionNeeded(event: AgentPermissionNeededEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    const chat = session?.chats.get(event.chatUri);
+    if (!session || !chat) {
+      return;
+    }
+
+    chat.status = replaceActivity(chat.status, SessionStatus.InputNeeded);
+    session.state.status = replaceActivity(session.state.status, SessionStatus.InputNeeded);
+
+    const part = chat.activeTurn?.responseParts.find(
+      (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === event.toolCallId,
+    );
+    const toolCall: ToolCallState =
+      part && part.kind === ResponsePartKind.ToolCall
+        ? part.toolCall
+        : {
+            toolCallId: event.toolCallId,
+            toolName: event.params.toolCall.name ?? 'tool',
+            displayName: event.params.toolCall.title ?? event.params.toolCall.name ?? 'Tool',
+            status: ToolCallStatus.PendingConfirmation,
+            invocationMessage: event.params.toolCall.title ?? 'Tool permission requested',
+            options: mapPermissionOptions(event.params.options),
+          };
+
+    const inputRequest = {
+      id: `perm:${event.toolCallId}`,
+      kind: 'toolConfirmation' as const,
+      chat: event.chatUri,
+      turnId: event.turnId,
+      toolCall,
+    };
+
+    session.state.inputNeeded = [
+      ...(session.state.inputNeeded ?? []).filter((r) => r.id !== inputRequest.id),
+      inputRequest,
+    ];
+
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededSet,
+      input: inputRequest,
+    });
+    this._syncChatSummaryInSession(session, chat);
+    this._touchSessionSummary(session, { status: session.state.status });
+  }
+
+  private _handlePermissionCleared(event: AgentPermissionClearedEvent): void {
+    const session = this._sessions.get(event.sessionUri);
+    if (!session) {
+      return;
+    }
+    const id = `perm:${event.toolCallId}`;
+    session.state.inputNeeded = (session.state.inputNeeded ?? []).filter((r) => r.id !== id);
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededRemoved,
+      id,
+    });
+
+    if ((session.state.inputNeeded?.length ?? 0) === 0) {
+      const defaultChat = session.state.defaultChat
+        ? session.chats.get(session.state.defaultChat)
+        : undefined;
+      if (defaultChat?.activeTurn) {
+        defaultChat.status = replaceActivity(defaultChat.status, SessionStatus.InProgress);
+        session.state.status = replaceActivity(session.state.status, SessionStatus.InProgress);
+        this._syncChatSummaryInSession(session, defaultChat);
+        this._touchSessionSummary(session, { status: session.state.status });
+      }
+    }
+  }
+
+  private _applyChatActionToState(chat: ChatState, action: StateAction): void {
+    const active = chat.activeTurn;
+    if (!active) {
+      return;
+    }
+
+    switch (action.type) {
+      case ActionType.ChatResponsePart: {
+        if (action.part && typeof action.part === 'object') {
+          active.responseParts.push(action.part as ChatState['turns'][number]['responseParts'][number]);
+        }
+        break;
+      }
+
+      case ActionType.ChatDelta: {
+        const partId = action.partId as string;
+        const content = (action.content as string) ?? '';
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.Markdown && p.id === partId,
+        );
+        if (part && part.kind === ResponsePartKind.Markdown) {
+          part.content += content;
+        }
+        break;
+      }
+
+      case ActionType.ChatReasoning: {
+        const partId = action.partId as string;
+        const content = (action.content as string) ?? '';
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.Reasoning && p.id === partId,
+        );
+        if (part && part.kind === ResponsePartKind.Reasoning) {
+          part.content += content;
+          if (typeof action.duration === 'number') {
+            part.duration = action.duration;
+          }
+        }
+        break;
+      }
+
+      case ActionType.ChatToolCallStart: {
+        const toolCall: ToolCallState = {
+          toolCallId: action.toolCallId as string,
+          toolName: action.toolName as string,
+          displayName: action.displayName as string,
+          ...(typeof action.intention === 'string' ? { intention: action.intention } : {}),
+          status: ToolCallStatus.Streaming,
+        };
+        active.responseParts.push({ kind: ResponsePartKind.ToolCall, toolCall });
+        break;
+      }
+
+      case ActionType.ChatToolCallReady: {
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === action.toolCallId,
+        );
+        if (part && part.kind === ResponsePartKind.ToolCall) {
+          const confirmed = action.confirmed as ToolCallConfirmationReason | undefined;
+          part.toolCall = {
+            ...part.toolCall,
+            status: confirmed ? ToolCallStatus.Running : ToolCallStatus.PendingConfirmation,
+            invocationMessage: action.invocationMessage as string,
+            ...(action.intention !== undefined ? { intention: action.intention as string } : {}),
+            ...(action.toolInput !== undefined ? { toolInput: action.toolInput as string } : {}),
+            ...(action.confirmationTitle !== undefined
+              ? { confirmationTitle: action.confirmationTitle as string }
+              : {}),
+            ...(Array.isArray(action.options) ? { options: action.options as ConfirmationOption[] } : {}),
+            ...(confirmed ? { confirmed } : {}),
+          };
+        }
+        break;
+      }
+
+      case ActionType.ChatToolCallConfirmed: {
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === action.toolCallId,
+        );
+        if (part && part.kind === ResponsePartKind.ToolCall) {
+          if (action.approved) {
+            part.toolCall = {
+              ...part.toolCall,
+              status: ToolCallStatus.Running,
+              confirmed:
+                (action.confirmed as ToolCallConfirmationReason | undefined) ??
+                ToolCallConfirmationReason.UserAction,
+            };
+          } else {
+            part.toolCall = {
+              ...part.toolCall,
+              status: ToolCallStatus.Cancelled,
+              reason:
+                (action.reason as ToolCallCancellationReason | undefined) ??
+                ToolCallCancellationReason.Denied,
+            };
+          }
+        }
+        break;
+      }
+
+      case ActionType.ChatToolCallContentChanged: {
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === action.toolCallId,
+        );
+        if (part && part.kind === ResponsePartKind.ToolCall && Array.isArray(action.content)) {
+          part.toolCall.content = action.content as ToolResultContent[];
+        }
+        break;
+      }
+
+      case ActionType.ChatToolCallComplete: {
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === action.toolCallId,
+        );
+        const result = action.result as ToolCallResult | undefined;
+        if (part && part.kind === ResponsePartKind.ToolCall && result) {
+          part.toolCall = {
+            ...part.toolCall,
+            status: ToolCallStatus.Completed,
+            confirmed: part.toolCall.confirmed ?? ToolCallConfirmationReason.NotNeeded,
+            success: result.success,
+            pastTenseMessage: result.pastTenseMessage,
+            ...(result.content ? { content: result.content } : {}),
+            ...(result.error ? { error: result.error } : {}),
+          };
+        }
+        break;
+      }
+
+      case ActionType.ChatUsage: {
+        if (action.usage && typeof action.usage === 'object') {
+          active.usage = { ...(active.usage ?? {}), ...(action.usage as UsageInfo) };
+        }
+        break;
+      }
+
+      case ActionType.ChatTurnComplete:
+      case ActionType.ChatTurnCancelled:
+      case ActionType.ChatError: {
+        if (action.type === ActionType.ChatError && action.part && typeof action.part === 'object') {
+          active.responseParts.push(action.part as ChatState['turns'][number]['responseParts'][number]);
+        }
+        const state =
+          action.type === ActionType.ChatTurnComplete
+            ? TurnState.Complete
+            : action.type === ActionType.ChatTurnCancelled
+              ? TurnState.Cancelled
+              : TurnState.Error;
+        chat.turns.push({
+          id: active.id,
+          startedAt: active.startedAt,
+          duration: typeof action.duration === 'number' ? action.duration : undefined,
+          message: active.message,
+          responseParts: active.responseParts,
+          usage: active.usage,
+          state,
+        });
+        chat.activeTurn = undefined;
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private _buildSnapshot(resource: AhpUri): Snapshot | undefined {
+    if (resource === ROOT_STATE_URI) {
+      const rootState: RootState = {
+        agents: [this._agent.getAgentInfo()],
+        activeSessions: this._sessions.size,
+      };
+      return { resource, state: rootState, fromSeq: this._serverSeq };
+    }
+
+    const session = this._sessions.get(resource);
+    if (session) {
+      return {
+        resource,
+        state: structuredClone(session.state),
+        fromSeq: this._serverSeq,
+      };
+    }
+
+    const ownerUri = this._chatToSession.get(resource);
+    const chat = ownerUri ? this._sessions.get(ownerUri)?.chats.get(resource) : undefined;
+    if (chat) {
+      return {
+        resource,
+        state: structuredClone(chat),
+        fromSeq: this._serverSeq,
+      };
+    }
+
+    return undefined;
+  }
+
+  private _toChatSummary(chat: ChatState): ChatSummary {
+    return {
+      resource: chat.resource,
+      title: chat.title,
+      status: chat.status,
+      ...(chat.activity ? { activity: chat.activity } : {}),
+      modifiedAt: chat.modifiedAt,
+      ...(chat.origin ? { origin: chat.origin } : {}),
+      movable: chat.movable,
+      interactivity: chat.interactivity,
+      ...(chat.workingDirectories ? { workingDirectories: chat.workingDirectories } : {}),
+    };
+  }
+
+  private _toSessionSummary(session: StoredSession): SessionSummary {
+    return {
+      resource: session.resource,
+      provider: session.state.provider,
+      title: session.state.title,
+      status: session.state.status,
+      ...(session.state.activity ? { activity: session.state.activity } : {}),
+      ...(session.state.project ? { project: session.state.project } : {}),
+      ...(session.state.workingDirectories
+        ? { workingDirectories: session.state.workingDirectories }
+        : {}),
+      createdAt: session.createdAt,
+      modifiedAt: session.modifiedAt,
+      defaultChat: session.state.defaultChat,
+      chats: session.state.chats.map((c) => ({
+        resource: c.resource,
+        title: c.title,
+        origin: c.origin,
+        interactivity: c.interactivity,
+        status: c.status,
+      })),
+    };
+  }
+
+  private _syncChatSummaryInSession(session: StoredSession, chat: ChatState): void {
+    const summary = this._toChatSummary(chat);
+    const idx = session.state.chats.findIndex((c) => c.resource === chat.resource);
+    if (idx >= 0) {
+      session.state.chats[idx] = summary;
+    } else {
+      session.state.chats.push(summary);
+    }
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionChatUpdated,
+      chat: summary,
+    });
+  }
+
+  private _touchSessionSummary(session: StoredSession, changes: Partial<SessionSummary>): void {
+    session.modifiedAt = new Date().toISOString();
+    this._broadcastNotification(ROOT_STATE_URI, 'root/sessionSummaryChanged', {
+      channel: ROOT_STATE_URI,
+      session: session.resource,
+      changes: {
+        ...changes,
+        modifiedAt: session.modifiedAt,
+        chats: session.state.chats.map((c) => ({
+          resource: c.resource,
+          title: c.title,
+          origin: c.origin,
+          interactivity: c.interactivity,
+          status: c.status,
+        })),
+      },
+    });
+  }
+
+  private _broadcastAction(
+    channel: AhpUri,
+    action: StateAction,
+    origin?: ActionOrigin,
+    rejectionReason?: string,
+  ): void {
+    this._serverSeq += 1;
+    const envelope: ActionEnvelope = {
+      channel,
+      action,
+      serverSeq: this._serverSeq,
+      origin,
+      ...(rejectionReason ? { rejectionReason } : {}),
+    };
+    this._broadcastNotification(channel, 'action', envelope);
+  }
+
+  private _broadcastNotification(channel: AhpUri, method: string, params: unknown): void {
+    const payload = JSON.stringify({ jsonrpc: '2.0', method, params });
+    for (const client of this._clients) {
+      if (client.initialized && client.subscriptions.has(channel) && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(payload);
+      }
+    }
+  }
+
+  private _send(ws: WebSocket, msg: JsonRpcMessage): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  // ---- Local filesystem resource* handlers --------------------------------
+
+  private async _handleResourceList(p: Record<string, unknown>): Promise<{ entries: { name: string; type: 'file' | 'directory' }[] }> {
+    const uri = typeof p.uri === 'string' ? p.uri : '';
+    const fsPath = uriToFsPath(uri, '');
+    if (!fsPath) {
+      throw new AhpRpcError(AhpErrorCode.NotFound, `Invalid URI: ${uri}`);
+    }
+    try {
+      const dirents = await fs.readdir(fsPath, { withFileTypes: true });
+      const entries = dirents.map((d) => ({
+        name: d.name,
+        type: (d.isDirectory() ? 'directory' : 'file') as 'file' | 'directory',
+      }));
+      return { entries };
+    } catch (err) {
+      throw mapFsError(err, uri);
+    }
+  }
+
+  private async _handleResourceResolve(p: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const uri = typeof p.uri === 'string' ? p.uri : '';
+    const followSymlinks = p.followSymlinks !== false;
+    const fsPath = uriToFsPath(uri, '');
+    if (!fsPath) {
+      throw new AhpRpcError(AhpErrorCode.NotFound, `Invalid URI: ${uri}`);
+    }
+    try {
+      const st = followSymlinks ? await fs.stat(fsPath) : await fs.lstat(fsPath);
+      const resolvedPath = followSymlinks ? await fs.realpath(fsPath).catch(() => fsPath) : fsPath;
+      const type = st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file';
+      return {
+        uri: pathToFileURL(resolvedPath).toString(),
+        type,
+        size: st.size,
+        mtime: st.mtime.toISOString(),
+        ctime: st.ctime.toISOString(),
+      };
+    } catch (err) {
+      throw mapFsError(err, uri);
+    }
+  }
+
+  private async _handleResourceRead(p: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const uri = typeof p.uri === 'string' ? p.uri : '';
+    const encoding = p.encoding === 'utf-8' ? 'utf-8' : 'base64';
+    const fsPath = uriToFsPath(uri, '');
+    if (!fsPath) {
+      throw new AhpRpcError(AhpErrorCode.NotFound, `Invalid URI: ${uri}`);
+    }
+    try {
+      const buf = await fs.readFile(fsPath);
+      return {
+        data: encoding === 'utf-8' ? buf.toString('utf-8') : buf.toString('base64'),
+        encoding,
+      };
+    } catch (err) {
+      throw mapFsError(err, uri);
+    }
+  }
+
+  private async _handleResourceWrite(p: Record<string, unknown>): Promise<Record<string, never>> {
+    const uri = typeof p.uri === 'string' ? p.uri : '';
+    const data = typeof p.data === 'string' ? p.data : '';
+    const encoding = p.encoding === 'base64' ? 'base64' : 'utf-8';
+    const fsPath = uriToFsPath(uri, '');
+    if (!fsPath) {
+      throw new AhpRpcError(AhpErrorCode.NotFound, `Invalid URI: ${uri}`);
+    }
+    try {
+      const buf = Buffer.from(data, encoding);
+      await fs.writeFile(fsPath, buf);
+      return {};
+    } catch (err) {
+      throw mapFsError(err, uri);
+    }
+  }
+
+  private async _handleResourceMkdir(p: Record<string, unknown>): Promise<Record<string, never>> {
+    const uri = typeof p.uri === 'string' ? p.uri : '';
+    const fsPath = uriToFsPath(uri, '');
+    if (!fsPath) {
+      throw new AhpRpcError(AhpErrorCode.NotFound, `Invalid URI: ${uri}`);
+    }
+    try {
+      await fs.mkdir(fsPath, { recursive: true });
+      return {};
+    } catch (err) {
+      throw mapFsError(err, uri);
+    }
+  }
+}
+
+class AhpRpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly data?: unknown,
+  ) {
+    super(message);
+    this.name = 'AhpRpcError';
+  }
+}
+
+function mapFsError(err: unknown, uri: string): AhpRpcError {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') {
+    return new AhpRpcError(AhpErrorCode.NotFound, `Not found: ${uri}`);
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return new AhpRpcError(AhpErrorCode.PermissionDenied, `Permission denied: ${uri}`);
+  }
+  if (code === 'EEXIST') {
+    return new AhpRpcError(AhpErrorCode.AlreadyExists, `Already exists: ${uri}`);
+  }
+  return new AhpRpcError(
+    JsonRpcErrorCode.InternalError,
+    err instanceof Error ? err.message : String(err),
+  );
+}
