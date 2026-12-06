@@ -185,6 +185,19 @@ suite('Antigravity Custom Agent Extension Test Suite', () => {
       assert.strictEqual(init.snapshots[0].state.agents[0].provider, ANTIGRAVITY_PROVIDER_ID);
       assert.ok(init.snapshots[0].state.agents[0].models.length > 0);
 
+      const resolvedCfg = await rpc<{
+        schema: { properties: Record<string, { enum?: string[]; sessionMutable?: boolean; chatMutable?: boolean }> };
+        values: Record<string, unknown>;
+      }>('resolveSessionConfig', {
+        provider: ANTIGRAVITY_PROVIDER_ID,
+        config: { autoApprove: 'autoApprove' },
+      });
+      assert.deepStrictEqual(resolvedCfg.schema.properties.mode?.enum, ['interactive', 'plan']);
+      assert.strictEqual(resolvedCfg.schema.properties.mode?.sessionMutable, true);
+      assert.deepStrictEqual(resolvedCfg.schema.properties.autoApprove?.enum, ['default', 'assisted', 'autoApprove']);
+      assert.strictEqual(resolvedCfg.schema.properties.autoApprove?.sessionMutable, true);
+      assert.strictEqual(resolvedCfg.values.autoApprove, 'autoApprove');
+
       const sessionUri = 'ahp-session:/test-e2e-session';
       await rpc('createSession', {
         channel: sessionUri,

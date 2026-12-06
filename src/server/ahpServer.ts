@@ -460,12 +460,8 @@ export class AhpWebSocketServer {
       }
 
       case 'resolveSessionConfig': {
-        const { schema, values } = this._agent.getSessionConfigSchema();
-        const incoming = p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : {};
-        return {
-          schema,
-          values: { ...values, ...incoming },
-        };
+        const incoming = p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : undefined;
+        return this._agent.resolveSessionConfigValues(incoming);
       }
 
       case 'sessionConfigCompletions':
@@ -500,10 +496,10 @@ export class AhpWebSocketServer {
 
         const now = new Date().toISOString();
         const defaultChatUri = buildDefaultChatUri(sessionUri);
-        const configBase = this._agent.getSessionConfigSchema();
         const incomingConfig =
-          p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : {};
-        const mergedConfigValues = { ...configBase.values, ...incomingConfig };
+          p.config && typeof p.config === 'object' ? (p.config as Record<string, unknown>) : undefined;
+        const { schema: configSchema, values: mergedConfigValues } =
+          this._agent.resolveSessionConfigValues(incomingConfig);
 
         const defaultChatState: ChatState = {
           resource: defaultChatUri,
@@ -534,7 +530,7 @@ export class AhpWebSocketServer {
           chats: [this._toChatSummary(defaultChatState)],
           defaultChat: defaultChatUri,
           config: {
-            schema: configBase.schema,
+            schema: configSchema,
             values: mergedConfigValues,
           },
           inputNeeded: [],
@@ -689,6 +685,11 @@ export class AhpWebSocketServer {
           if (key && session.state.config) {
             session.state.config.values[key] = action.value;
             if (session.state.defaultChat) {
+              const defaultChat = session.chats.get(session.state.defaultChat);
+              if (defaultChat) {
+                defaultChat.config = defaultChat.config ?? { values: {} };
+                defaultChat.config.values[key] = action.value;
+              }
               void this._agent.setSessionConfig(session.state.defaultChat, key, action.value);
             }
           }

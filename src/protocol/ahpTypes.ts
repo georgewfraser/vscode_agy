@@ -223,6 +223,7 @@ export interface ConfigPropertySchema {
   enumLabels?: string[];
   enumDescriptions?: string[];
   readOnly?: boolean;
+  sessionMutable?: boolean;
   chatMutable?: boolean;
   mutable?: boolean;
 }

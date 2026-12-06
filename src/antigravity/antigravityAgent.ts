@@ -75,6 +75,8 @@ interface ActiveChatBinding {
   cwd: string;
   currentModelId?: string;
   currentModeId?: string;
+  sessionMode: AntigravitySessionMode;
+  autoApprove: AntigravityAutoApproveLevel;
   activeTurn?: AntigravityTurnMapState;
   pendingPermission?: PendingPermissionEntry;
 }
@@ -101,8 +103,34 @@ export interface AgentPermissionClearedEvent {
 }
 
 export const ANTIGRAVITY_MODE_CONFIG_KEY = 'mode';
+export const ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY = 'autoApprove';
 export const ANTIGRAVITY_THINKING_LEVEL_KEY = 'thinkingLevel';
 export const ANTIGRAVITY_DEFAULT_MODEL_ALIAS = 'default';
+
+export type AntigravitySessionMode = 'interactive' | 'plan';
+export type AntigravityAutoApproveLevel = 'default' | 'assisted' | 'autoApprove';
+
+function defaultSessionModeFromConfig(config: AntigravityAgentConfig): AntigravitySessionMode {
+  return config.defaultMode === 'plan' ? 'plan' : 'interactive';
+}
+
+function defaultAutoApproveFromConfig(config: AntigravityAgentConfig): AntigravityAutoApproveLevel {
+  if (config.dangerouslySkipPermissions) {
+    return 'autoApprove';
+  }
+  if (config.defaultMode === 'auto' || config.defaultMode === 'accept-edits') {
+    return 'assisted';
+  }
+  return 'default';
+}
+
+function normalizeSessionMode(value: unknown, fallback: AntigravitySessionMode): AntigravitySessionMode {
+  return value === 'plan' || value === 'interactive' ? value : fallback;
+}
+
+function normalizeAutoApprove(value: unknown, fallback: AntigravityAutoApproveLevel): AntigravityAutoApproveLevel {
+  return value === 'default' || value === 'assisted' || value === 'autoApprove' ? value : fallback;
+}
 
 const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
@@ -216,28 +244,91 @@ export class AntigravityAgent extends EventEmitter {
   }
 
   getSessionConfigSchema(): { schema: ConfigSchema; values: Record<string, unknown> } {
-    const defaultMode = this._config.defaultMode ?? 'default';
+    const defaultMode = defaultSessionModeFromConfig(this._config);
+    const defaultAutoApprove = defaultAutoApproveFromConfig(this._config);
     return {
       schema: {
         type: 'object',
         properties: {
           [ANTIGRAVITY_MODE_CONFIG_KEY]: {
             type: 'string',
-            title: 'Execution Mode',
-            description: 'Antigravity execution and permission mode for this session.',
+            title: 'Mode',
+            description: 'Antigravity execution mode for this session.',
             default: defaultMode,
-            enum: this._modes.map((m) => m.id),
-            enumLabels: this._modes.map((m) => m.name),
-            enumDescriptions: this._modes.map((m) => m.description ?? ''),
-            mutable: true,
+            enum: ['interactive', 'plan'],
+            enumLabels: ['Interactive', 'Plan'],
+            enumDescriptions: [
+              'Execute tasks interactively with Antigravity.',
+              'Plan carefully before making edits or running commands.',
+            ],
+            sessionMutable: true,
+            chatMutable: true,
+          },
+          [ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY]: {
+            type: 'string',
+            title: 'Permissions',
+            description: 'How Antigravity handles tool call approvals.',
+            default: defaultAutoApprove,
+            enum: ['default', 'assisted', 'autoApprove'],
+            enumLabels: ['Manual permissions', 'Assisted', 'Bypass approvals'],
+            enumDescriptions: [
+              'Ask before edits and commands, per your permission settings.',
+              'Approve workspace edits and safe commands automatically; ask before risky actions.',
+              'Run all tool calls without asking for approval.',
+            ],
+            sessionMutable: true,
             chatMutable: true,
           },
         },
       },
       values: {
         [ANTIGRAVITY_MODE_CONFIG_KEY]: defaultMode,
+        [ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY]: defaultAutoApprove,
       },
     };
+  }
+
+  resolveSessionConfigValues(incoming?: Record<string, unknown>): {
+    schema: ConfigSchema;
+    values: Record<string, unknown>;
+  } {
+    const base = this.getSessionConfigSchema();
+    const values: Record<string, unknown> = { ...base.values };
+    if (incoming) {
+      for (const [key, prop] of Object.entries(base.schema.properties)) {
+        if (!(key in incoming)) {
+          continue;
+        }
+        const candidate = incoming[key];
+        if (prop.enum && prop.enum.length > 0) {
+          if (prop.enum.includes(candidate as string)) {
+            values[key] = candidate;
+          }
+        } else if (candidate !== undefined) {
+          values[key] = candidate;
+        }
+      }
+    }
+    return { schema: base.schema, values };
+  }
+
+  private _resolveAcpModeId(
+    sessionMode: AntigravitySessionMode,
+    autoApprove: AntigravityAutoApproveLevel,
+  ): string {
+    const availableIds = new Set(this._modes.map((m) => m.id));
+    if (sessionMode === 'plan' && availableIds.has('plan')) {
+      return 'plan';
+    }
+    if (autoApprove === 'autoApprove' || autoApprove === 'assisted') {
+      if (availableIds.has('auto')) {
+        return 'auto';
+      }
+      if (availableIds.has('accept-edits')) {
+        return 'accept-edits';
+      }
+    }
+    return availableIds.has('default') ? 'default' : (this._modes[0]?.id ?? 'default');
   }
 
   async initialize(): Promise<void> {
@@ -268,7 +359,15 @@ export class AntigravityAgent extends EventEmitter {
 
     let acpSessionId = options.existingAcpSessionId;
     let currentModelId = this._defaultModelId;
-    let currentModeId = (options.config?.[ANTIGRAVITY_MODE_CONFIG_KEY] as string | undefined) ?? this._config.defaultMode ?? 'default';
+    const sessionMode = normalizeSessionMode(
+      options.config?.[ANTIGRAVITY_MODE_CONFIG_KEY],
+      defaultSessionModeFromConfig(this._config),
+    );
+    const autoApprove = normalizeAutoApprove(
+      options.config?.[ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY],
+      defaultAutoApproveFromConfig(this._config),
+    );
+    let currentModeId = this._resolveAcpModeId(sessionMode, autoApprove);
 
     if (acpSessionId) {
       try {
@@ -276,6 +375,7 @@ export class AntigravityAgent extends EventEmitter {
       } catch {
         await client.request('session/load', { sessionId: acpSessionId, cwd, mcpServers: [] });
       }
+      await this._applyMode(client, acpSessionId, currentModeId);
     } else {
       const res = await client.request<AcpSessionNewResult>('session/new', {
         cwd,
@@ -284,6 +384,7 @@ export class AntigravityAgent extends EventEmitter {
       acpSessionId = res.sessionId;
       this._ingestCatalogFromSessionNew(res);
       currentModelId = res.models?.currentModelId ?? this._defaultModelId;
+      currentModeId = this._resolveAcpModeId(sessionMode, autoApprove);
       if (currentModeId && currentModeId !== res.modes?.currentModeId) {
         await this._applyMode(client, acpSessionId, currentModeId);
       }
@@ -296,6 +397,8 @@ export class AntigravityAgent extends EventEmitter {
       cwd,
       currentModelId,
       currentModeId,
+      sessionMode,
+      autoApprove,
     };
 
     this._bindingsByChat.set(options.chatUri, binding);
@@ -310,9 +413,20 @@ export class AntigravityAgent extends EventEmitter {
       return;
     }
     const client = await this._ensureClient();
-    if (key === ANTIGRAVITY_MODE_CONFIG_KEY) {
-      await this._applyMode(client, binding.acpSessionId, value);
-      binding.currentModeId = value;
+    if (key === ANTIGRAVITY_MODE_CONFIG_KEY || key === ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY) {
+      if (key === ANTIGRAVITY_MODE_CONFIG_KEY) {
+        binding.sessionMode = normalizeSessionMode(value, binding.sessionMode);
+      } else {
+        binding.autoApprove = normalizeAutoApprove(value, binding.autoApprove);
+      }
+      const nextAcpMode = this._resolveAcpModeId(binding.sessionMode, binding.autoApprove);
+      if (nextAcpMode !== binding.currentModeId) {
+        await this._applyMode(client, binding.acpSessionId, nextAcpMode);
+        binding.currentModeId = nextAcpMode;
+      }
+      this._log(
+        `[AntigravityAgent] Updated session config ${key}=${value} -> mode=${binding.sessionMode}, autoApprove=${binding.autoApprove}, acpMode=${nextAcpMode}`,
+      );
     } else {
       await client.request('session/set_config_option', {
         sessionId: binding.acpSessionId,
@@ -934,6 +1048,27 @@ export class AntigravityAgent extends EventEmitter {
             : { outcome: 'cancelled' },
         },
       };
+    }
+
+    // Honor session-level autoApprove permissions immediately when configured
+    const shouldAutoApprove =
+      binding.autoApprove === 'autoApprove' ||
+      (binding.autoApprove === 'assisted' && params.toolCall.kind === 'edit');
+    if (shouldAutoApprove) {
+      const allowOpt =
+        params.options?.find((o) => o.kind === 'allow_always') ??
+        params.options?.find((o) => o.kind === 'allow_once') ??
+        params.options?.find((o) => o.kind.startsWith('allow'));
+      if (allowOpt) {
+        this._log(
+          `[AntigravityAgent] Auto-approved tool ${params.toolCall.toolCallId} (${params.toolCall.kind ?? 'tool'}) under autoApprove=${binding.autoApprove}`,
+        );
+        return {
+          result: {
+            outcome: { outcome: 'selected', optionId: allowOpt.optionId },
+          },
+        };
+      }
     }
 
     const actions = mapAcpPermissionRequest(binding.activeTurn, params);
