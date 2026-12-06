@@ -194,7 +194,7 @@ suite('Antigravity Custom Agent Extension Test Suite', () => {
       });
       assert.deepStrictEqual(resolvedCfg.schema.properties.mode?.enum, ['interactive', 'plan']);
       assert.strictEqual(resolvedCfg.schema.properties.mode?.sessionMutable, true);
-      assert.deepStrictEqual(resolvedCfg.schema.properties.autoApprove?.enum, ['default', 'assisted', 'autoApprove']);
+      assert.deepStrictEqual(resolvedCfg.schema.properties.autoApprove?.enum, ['default', 'autoApprove']);
       assert.strictEqual(resolvedCfg.schema.properties.autoApprove?.sessionMutable, true);
       assert.strictEqual(resolvedCfg.values.autoApprove, 'autoApprove');
 

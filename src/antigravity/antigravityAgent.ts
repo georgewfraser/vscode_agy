@@ -108,18 +108,15 @@ export const ANTIGRAVITY_THINKING_LEVEL_KEY = 'thinkingLevel';
 export const ANTIGRAVITY_DEFAULT_MODEL_ALIAS = 'default';
 
 export type AntigravitySessionMode = 'interactive' | 'plan';
-export type AntigravityAutoApproveLevel = 'default' | 'assisted' | 'autoApprove';
+export type AntigravityAutoApproveLevel = 'default' | 'autoApprove';
 
 function defaultSessionModeFromConfig(config: AntigravityAgentConfig): AntigravitySessionMode {
   return config.defaultMode === 'plan' ? 'plan' : 'interactive';
 }
 
 function defaultAutoApproveFromConfig(config: AntigravityAgentConfig): AntigravityAutoApproveLevel {
-  if (config.dangerouslySkipPermissions) {
+  if (config.dangerouslySkipPermissions || config.defaultMode === 'auto') {
     return 'autoApprove';
-  }
-  if (config.defaultMode === 'auto' || config.defaultMode === 'accept-edits') {
-    return 'assisted';
   }
   return 'default';
 }
@@ -129,7 +126,7 @@ function normalizeSessionMode(value: unknown, fallback: AntigravitySessionMode):
 }
 
 function normalizeAutoApprove(value: unknown, fallback: AntigravityAutoApproveLevel): AntigravityAutoApproveLevel {
-  return value === 'default' || value === 'assisted' || value === 'autoApprove' ? value : fallback;
+  return value === 'default' || value === 'autoApprove' ? value : fallback;
 }
 
 const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
@@ -269,11 +266,10 @@ export class AntigravityAgent extends EventEmitter {
             title: 'Permissions',
             description: 'How Antigravity handles tool call approvals.',
             default: defaultAutoApprove,
-            enum: ['default', 'assisted', 'autoApprove'],
-            enumLabels: ['Manual permissions', 'Assisted', 'Bypass approvals'],
+            enum: ['default', 'autoApprove'],
+            enumLabels: ['Default permissions', 'Allow all'],
             enumDescriptions: [
               'Ask before edits and commands, per your permission settings.',
-              'Approve workspace edits and safe commands automatically; ask before risky actions.',
               'Run all tool calls without asking for approval.',
             ],
             sessionMutable: true,
@@ -320,13 +316,16 @@ export class AntigravityAgent extends EventEmitter {
     if (sessionMode === 'plan' && availableIds.has('plan')) {
       return 'plan';
     }
-    if (autoApprove === 'autoApprove' || autoApprove === 'assisted') {
+    if (autoApprove === 'autoApprove') {
       if (availableIds.has('auto')) {
         return 'auto';
       }
       if (availableIds.has('accept-edits')) {
         return 'accept-edits';
       }
+    }
+    if (this._config.defaultMode === 'accept-edits' && availableIds.has('accept-edits')) {
+      return 'accept-edits';
     }
     return availableIds.has('default') ? 'default' : (this._modes[0]?.id ?? 'default');
   }
@@ -1051,9 +1050,7 @@ export class AntigravityAgent extends EventEmitter {
     }
 
     // Honor session-level autoApprove permissions immediately when configured
-    const shouldAutoApprove =
-      binding.autoApprove === 'autoApprove' ||
-      (binding.autoApprove === 'assisted' && params.toolCall.kind === 'edit');
+    const shouldAutoApprove = binding.autoApprove === 'autoApprove';
     if (shouldAutoApprove) {
       const allowOpt =
         params.options?.find((o) => o.kind === 'allow_always') ??
