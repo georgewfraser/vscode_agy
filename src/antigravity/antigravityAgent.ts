@@ -449,31 +449,61 @@ export class AntigravityAgent extends EventEmitter {
   }
 
   async setSessionConfig(chatUri: AhpUri, key: string, value: unknown): Promise<void> {
+    await this.setSessionConfigs(chatUri, { [key]: value });
+  }
+
+  async setSessionConfigs(chatUri: AhpUri, entries: Record<string, unknown>): Promise<void> {
     const binding = this._bindingsByChat.get(chatUri);
-    if (!binding || typeof value !== 'string') {
+    if (!binding) {
       return;
     }
-    const client = await this._ensureClient();
-    if (key === ANTIGRAVITY_MODE_CONFIG_KEY || key === ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY) {
+
+    let modeOrApprovalChanged = false;
+    const otherEntries: Array<[string, string]> = [];
+
+    for (const [key, value] of Object.entries(entries)) {
+      if (typeof value !== 'string') {
+        continue;
+      }
       if (key === ANTIGRAVITY_MODE_CONFIG_KEY) {
         binding.sessionMode = normalizeSessionMode(value, binding.sessionMode);
-      } else {
+        modeOrApprovalChanged = true;
+      } else if (key === ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY) {
         binding.autoApprove = normalizeAutoApprove(value, binding.autoApprove);
+        modeOrApprovalChanged = true;
+      } else {
+        otherEntries.push([key, value]);
       }
+    }
+
+    if (!modeOrApprovalChanged && otherEntries.length === 0) {
+      return;
+    }
+
+    const client = await this._ensureClient();
+    if (modeOrApprovalChanged) {
       const nextAcpMode = this._resolveAcpModeId(binding.sessionMode, binding.autoApprove);
       if (nextAcpMode !== binding.currentModeId) {
         await this._applyMode(client, binding.acpSessionId, nextAcpMode);
         binding.currentModeId = nextAcpMode;
       }
       this._log(
-        `[AntigravityAgent] Updated session config ${key}=${value} -> mode=${binding.sessionMode}, autoApprove=${binding.autoApprove}, acpMode=${nextAcpMode}`,
+        `[AntigravityAgent] Updated session config (${Object.keys(entries).join(', ')}) -> mode=${binding.sessionMode}, autoApprove=${binding.autoApprove}, acpMode=${nextAcpMode}`,
       );
-    } else {
-      await client.request('session/set_config_option', {
-        sessionId: binding.acpSessionId,
-        configId: key,
-        value,
-      });
+    }
+
+    for (const [key, value] of otherEntries) {
+      try {
+        await client.request('session/set_config_option', {
+          sessionId: binding.acpSessionId,
+          configId: key,
+          value,
+        });
+      } catch (err) {
+        this._log(
+          `[AntigravityAgent] Ignoring unsupported session config option ${key}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   }
 

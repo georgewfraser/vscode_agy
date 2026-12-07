@@ -215,6 +215,7 @@ export const enum ActionType {
   ChatInputCompleted = 'chat/inputCompleted',
   ChatPendingMessageSet = 'chat/pendingMessageSet',
   ChatPendingMessageRemoved = 'chat/pendingMessageRemoved',
+  ChatQueuedMessagesReordered = 'chat/queuedMessagesReordered',
 }
 
 export interface ConfigPropertySchema {
@@ -640,6 +641,14 @@ export interface ActiveTurn {
   usage: UsageInfo | undefined;
 }
 
+export type PendingMessageKind = 'queued' | 'steering';
+
+export interface PendingMessage {
+  readonly id: string;
+  readonly kind?: PendingMessageKind;
+  readonly message: Message;
+}
+
 export interface ChatState {
   resource: AhpUri;
   title: string;
@@ -654,6 +663,8 @@ export interface ChatState {
   config?: { values: Record<string, unknown> };
   turns: Turn[];
   activeTurn?: ActiveTurn;
+  queuedMessages?: PendingMessage[];
+  steeringMessage?: PendingMessage;
   draft?: Message;
   _meta?: Record<string, unknown>;
 }

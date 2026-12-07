@@ -35,6 +35,8 @@ import {
   type JsonRpcMessage,
   type JsonRpcRequest,
   type Message,
+  type PendingMessage,
+  type PendingMessageKind,
   type ProjectInfo,
   type RootState,
   type SessionInputRequest,
@@ -565,7 +567,6 @@ export class AhpWebSocketServer {
           movable: false,
           interactivity: ChatInteractivity.Full,
           workingDirectories: workingDirs,
-          config: { values: mergedConfigValues },
           turns: [],
         };
 
@@ -586,7 +587,7 @@ export class AhpWebSocketServer {
           defaultChat: defaultChatUri,
           config: {
             schema: configSchema,
-            values: mergedConfigValues,
+            values: { ...mergedConfigValues },
           },
           inputNeeded: [],
         };
@@ -758,16 +759,36 @@ export class AhpWebSocketServer {
           return;
         }
         case ActionType.SessionConfigChanged: {
-          const key = typeof action.key === 'string' ? action.key : undefined;
-          if (key && session.state.config) {
-            session.state.config.values[key] = action.value;
+          const patch = this._extractConfigPatch(action);
+          if (patch && session.state.config) {
+            const nextValues = patch.replace
+              ? { ...patch.entries }
+              : { ...session.state.config.values, ...patch.entries };
+            session.state.config.values = nextValues;
+
             if (session.state.defaultChat) {
               const defaultChat = session.chats.get(session.state.defaultChat);
-              if (defaultChat) {
-                defaultChat.config = defaultChat.config ?? { values: {} };
-                defaultChat.config.values[key] = action.value;
+              if (defaultChat?.config) {
+                const updatedOwn = { ...defaultChat.config.values };
+                for (const key of Object.keys(patch.entries)) {
+                  delete updatedOwn[key];
+                }
+                if (patch.replace) {
+                  defaultChat.config = undefined;
+                } else if (Object.keys(updatedOwn).length === 0) {
+                  defaultChat.config = undefined;
+                } else {
+                  defaultChat.config = { values: updatedOwn };
+                }
               }
-              void this._agent.setSessionConfig(session.state.defaultChat, key, action.value);
+
+              const entriesToApply: Record<string, unknown> = patch.replace
+                ? {
+                    ...this._agent.resolveSessionConfigValues(nextValues).values,
+                    ...patch.entries,
+                  }
+                : patch.entries;
+              this._applyAgentConfigEntries(session.state.defaultChat, entriesToApply);
             }
           }
           this._broadcastAction(channel, action, origin);
@@ -794,53 +815,16 @@ export class AhpWebSocketServer {
         const startedAt =
           typeof action.startedAt === 'string' ? action.startedAt : new Date().toISOString();
         const message = action.message as Message;
+        const queuedMessageId =
+          typeof action.queuedMessageId === 'string' ? action.queuedMessageId : undefined;
 
-        chat.activeTurn = {
-          id: turnId,
+        this._startChatTurn(ownerSession, chat, {
+          turnId,
           startedAt,
           message,
-          responseParts: [],
-          usage: undefined,
-        };
-        chat.draft = undefined;
-        chat.status = replaceActivity(chat.status, SessionStatus.InProgress);
-        chat.activity = 'Thinking…';
-        chat.modifiedAt = new Date().toISOString();
-
-        // Set initial session title from first prompt if still default
-        if (chat.turns.length === 0 && ownerSession.state.title === 'New Antigravity Session') {
-          const preview = message.text.trim().replace(/\s+/g, ' ').slice(0, 64);
-          if (preview) {
-            chat.title = preview;
-            ownerSession.state.title = preview;
-          }
-        }
-
-        ownerSession.state.status = replaceActivity(ownerSession.state.status, SessionStatus.InProgress);
-        ownerSession.state.activity = chat.activity;
-        this._syncChatSummaryInSession(ownerSession, chat);
-
-        // Echo accepted action first
-        this._broadcastAction(channel, action, origin);
-        this._touchSessionSummary(ownerSession, {
-          title: ownerSession.state.title,
-          status: ownerSession.state.status,
-          activity: ownerSession.state.activity,
-        });
-
-        // Dispatch prompt to Antigravity ACP agent
-        const mcpSpec = this._clientToolBridge.ensureSession(
-          ownerSession.resource,
-          ownerSession.state.activeClients,
-        );
-        void this._agent.sendMessage({
-          sessionUri: ownerSession.resource,
-          chatUri: channel,
-          turnId,
-          message,
-          workingDirectory: ownerSession.state.workingDirectories?.[0],
-          config: ownerSession.state.config?.values,
-          mcpServers: mcpSpec ? [mcpSpec] : [],
+          queuedMessageId,
+          origin,
+          action,
         });
         return;
       }
@@ -916,6 +900,81 @@ export class AhpWebSocketServer {
         return;
       }
 
+      case ActionType.ChatPendingMessageSet: {
+        const id = typeof action.id === 'string' ? action.id : '';
+        const message =
+          action.message && typeof action.message === 'object' ? (action.message as Message) : undefined;
+        if (!id || !message) {
+          this._broadcastAction(channel, action, origin, 'Invalid pending message');
+          return;
+        }
+        const kind: PendingMessageKind = action.kind === 'steering' ? 'steering' : 'queued';
+        const prevList = chat.queuedMessages ?? [];
+        const existingIdx = prevList.findIndex((m) => m.id === id);
+        const wasNew = existingIdx < 0;
+        const wasEmpty = prevList.length === 0;
+        const entry: PendingMessage = { id, kind, message };
+        const nextList = prevList.slice();
+        if (wasNew) {
+          nextList.push(entry);
+        } else {
+          nextList[existingIdx] = entry;
+        }
+        chat.queuedMessages = nextList;
+        if (kind === 'steering') {
+          chat.steeringMessage = entry;
+        } else if (chat.steeringMessage?.id === id) {
+          chat.steeringMessage = undefined;
+        }
+        this._broadcastAction(channel, action, origin);
+
+        const lastTurn = chat.turns.at(-1);
+        if (
+          !chat.activeTurn &&
+          wasNew &&
+          (wasEmpty || !lastTurn || lastTurn.state === TurnState.Complete)
+        ) {
+          this._tryConsumeNextQueuedMessage(ownerSession, chat);
+        }
+        return;
+      }
+
+      case ActionType.ChatPendingMessageRemoved: {
+        const id = typeof action.id === 'string' ? action.id : '';
+        const kind: PendingMessageKind = action.kind === 'steering' ? 'steering' : 'queued';
+        if (id) {
+          this._removePendingMessage(chat, id, kind);
+        }
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatQueuedMessagesReordered: {
+        const order = Array.isArray(action.order)
+          ? action.order.filter((item): item is string => typeof item === 'string')
+          : undefined;
+        if (order && chat.queuedMessages) {
+          const byId = new Map(chat.queuedMessages.map((m) => [m.id, m]));
+          const seen = new Set<string>();
+          const reordered: PendingMessage[] = [];
+          for (const id of order) {
+            const entry = byId.get(id);
+            if (entry && !seen.has(id)) {
+              seen.add(id);
+              reordered.push(entry);
+            }
+          }
+          for (const entry of chat.queuedMessages) {
+            if (!seen.has(entry.id)) {
+              reordered.push(entry);
+            }
+          }
+          chat.queuedMessages = reordered;
+        }
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
       case ActionType.ChatIsReadChanged: {
         chat.status = setStatusFlag(chat.status, SessionStatus.IsRead, Boolean(action.isRead));
         ownerSession.state.status = setStatusFlag(
@@ -971,14 +1030,34 @@ export class AhpWebSocketServer {
       }
 
       case ActionType.ChatConfigChanged: {
-        const key = typeof action.key === 'string' ? action.key : undefined;
-        if (key) {
-          chat.config = chat.config ?? { values: {} };
-          chat.config.values[key] = action.value;
-          if (ownerSession.state.config) {
-            ownerSession.state.config.values[key] = action.value;
+        const patch = this._extractConfigPatch(action);
+        if (patch) {
+          const prevChatValues = chat.config?.values ?? {};
+          const nextChatValues =
+            patch.replace || !chat.config
+              ? { ...patch.entries }
+              : { ...prevChatValues, ...patch.entries };
+          chat.config = { values: nextChatValues };
+
+          if (ownerSession.state.config && ownerSession.state.defaultChat === channel) {
+            ownerSession.state.config.values = {
+              ...ownerSession.state.config.values,
+              ...patch.entries,
+            };
           }
-          void this._agent.setSessionConfig(channel, key, action.value);
+
+          const entriesToApply: Record<string, unknown> = { ...patch.entries };
+          if (patch.replace) {
+            const fallbackValues = this._agent.resolveSessionConfigValues(
+              ownerSession.state.config?.values,
+            ).values;
+            for (const key of Object.keys(prevChatValues)) {
+              if (!(key in entriesToApply) && key in fallbackValues) {
+                entriesToApply[key] = fallbackValues[key];
+              }
+            }
+          }
+          this._applyAgentConfigEntries(channel, entriesToApply);
         }
         this._broadcastAction(channel, action, origin);
         return;
@@ -1063,6 +1142,166 @@ export class AhpWebSocketServer {
     if (summaryDirty) {
       this._touchSessionSummary(session, summaryChanges);
     }
+
+    if (terminalAction?.type === ActionType.ChatTurnCancelled) {
+      this._clearSteeringMessages(chat);
+    } else if (terminalAction?.type === ActionType.ChatTurnComplete) {
+      this._tryConsumeNextQueuedMessage(session, chat);
+    }
+  }
+
+  private _startChatTurn(
+    ownerSession: StoredSession,
+    chat: ChatState,
+    options: {
+      readonly turnId: string;
+      readonly startedAt: string;
+      readonly message: Message;
+      readonly queuedMessageId?: string;
+      readonly origin?: ActionOrigin;
+      readonly action?: StateAction;
+    },
+  ): void {
+    const { turnId, startedAt, message, queuedMessageId, origin } = options;
+
+    if (queuedMessageId !== undefined) {
+      if (chat.steeringMessage?.id === queuedMessageId) {
+        chat.steeringMessage = undefined;
+      }
+      if (chat.queuedMessages) {
+        const remaining = chat.queuedMessages.filter((m) => m.id !== queuedMessageId);
+        chat.queuedMessages = remaining.length > 0 ? remaining : undefined;
+      }
+    }
+
+    chat.activeTurn = {
+      id: turnId,
+      startedAt,
+      message,
+      responseParts: [],
+      usage: undefined,
+    };
+    if (origin) {
+      chat.draft = undefined;
+    }
+    chat.status = replaceActivity(chat.status, SessionStatus.InProgress);
+    chat.activity = 'Thinking…';
+    chat.modifiedAt = startedAt;
+
+    // Set initial session title from first prompt if still default
+    if (chat.turns.length === 0 && ownerSession.state.title === 'New Antigravity Session') {
+      const preview = message.text.trim().replace(/\s+/g, ' ').slice(0, 64);
+      if (preview) {
+        chat.title = preview;
+        ownerSession.state.title = preview;
+      }
+    }
+
+    ownerSession.state.status = replaceActivity(ownerSession.state.status, SessionStatus.InProgress);
+    ownerSession.state.activity = chat.activity;
+
+    const broadcastAction: StateAction = options.action ?? {
+      type: ActionType.ChatTurnStarted,
+      turnId,
+      startedAt,
+      message,
+      ...(queuedMessageId !== undefined ? { queuedMessageId } : {}),
+    };
+
+    // Broadcast turnStarted first so subscribers see activeTurn before session summary updates
+    this._broadcastAction(chat.resource, broadcastAction, origin);
+    this._syncChatSummaryInSession(ownerSession, chat);
+    this._touchSessionSummary(ownerSession, {
+      title: ownerSession.state.title,
+      status: ownerSession.state.status,
+      activity: ownerSession.state.activity,
+    });
+
+    // Dispatch prompt to Antigravity ACP agent
+    const mcpSpec = this._clientToolBridge.ensureSession(
+      ownerSession.resource,
+      ownerSession.state.activeClients,
+    );
+    const effectiveConfig: Record<string, unknown> = {
+      ...(ownerSession.state.config?.values ?? {}),
+      ...(chat.config?.values ?? {}),
+    };
+    void this._agent.sendMessage({
+      sessionUri: ownerSession.resource,
+      chatUri: chat.resource,
+      turnId,
+      message,
+      workingDirectory: ownerSession.state.workingDirectories?.[0],
+      config: effectiveConfig,
+      mcpServers: mcpSpec ? [mcpSpec] : [],
+    });
+  }
+
+  private _getSteeringMessages(chat: ChatState): PendingMessage[] {
+    const steering = (chat.queuedMessages ?? []).filter((m) => m.kind === 'steering');
+    if (
+      chat.steeringMessage &&
+      !(chat.queuedMessages ?? []).some((m) => m.id === chat.steeringMessage!.id)
+    ) {
+      return [chat.steeringMessage, ...steering];
+    }
+    return steering;
+  }
+
+  private _removePendingMessage(chat: ChatState, id: string, kind: PendingMessageKind): void {
+    if (kind === 'steering' && chat.steeringMessage?.id === id) {
+      chat.steeringMessage = undefined;
+    }
+    const list = chat.queuedMessages ?? [];
+    const idx = list.findIndex((m) => m.id === id && (m.kind ?? 'queued') === kind);
+    if (idx >= 0) {
+      const next = list.slice();
+      next.splice(idx, 1);
+      chat.queuedMessages = next.length > 0 ? next : undefined;
+    }
+  }
+
+  private _clearSteeringMessages(chat: ChatState): void {
+    const steering = this._getSteeringMessages(chat);
+    for (const entry of steering) {
+      this._removePendingMessage(chat, entry.id, 'steering');
+      this._broadcastAction(chat.resource, {
+        type: ActionType.ChatPendingMessageRemoved,
+        kind: 'steering',
+        id: entry.id,
+      });
+    }
+  }
+
+  private _tryConsumeNextQueuedMessage(session: StoredSession, chat: ChatState): void {
+    if (this._disposed || chat.activeTurn) {
+      return;
+    }
+    const lastTurn = chat.turns.at(-1);
+    if (
+      lastTurn?.state === TurnState.Error &&
+      lastTurn.responseParts.some((p) => p.kind === ResponsePartKind.Error && p.resumable)
+    ) {
+      return;
+    }
+    const nextPending =
+      this._getSteeringMessages(chat)[0] ??
+      chat.queuedMessages?.find((m) => m.kind !== 'steering');
+    if (!nextPending) {
+      return;
+    }
+
+    const turnId = crypto.randomUUID();
+    const startedAt = new Date().toISOString();
+    this._log(
+      `[AhpServer] Draining ${nextPending.kind ?? 'queued'} message ${nextPending.id} into turn ${turnId} on ${chat.resource}`,
+    );
+    this._startChatTurn(session, chat, {
+      turnId,
+      startedAt,
+      message: nextPending.message,
+      queuedMessageId: nextPending.id,
+    });
   }
 
   private _handlePermissionNeeded(event: AgentPermissionNeededEvent): void {
@@ -1166,6 +1405,35 @@ export class AhpWebSocketServer {
     }
   }
 
+  private _extractConfigPatch(
+    action: StateAction,
+  ): { entries: Record<string, unknown>; replace: boolean } | undefined {
+    if (action.config && typeof action.config === 'object' && !Array.isArray(action.config)) {
+      return {
+        entries: action.config as Record<string, unknown>,
+        replace: Boolean(action.replace),
+      };
+    }
+    if (typeof action.key === 'string') {
+      return {
+        entries: { [action.key]: action.value },
+        replace: false,
+      };
+    }
+    return undefined;
+  }
+
+  private _applyAgentConfigEntries(chatUri: AhpUri, entries: Record<string, unknown>): void {
+    if (Object.keys(entries).length === 0) {
+      return;
+    }
+    void this._agent.setSessionConfigs(chatUri, entries).catch((err) => {
+      this._log(
+        `[AhpServer] Failed to apply session config (${Object.keys(entries).join(', ')}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
+
   private _handleAgentConfigChanged(event: AgentConfigChangedEvent): void {
     const session = this._sessions.get(event.sessionUri);
     const chat = session?.chats.get(event.chatUri);
@@ -1175,18 +1443,17 @@ export class AhpWebSocketServer {
     if (session.state.config) {
       session.state.config.values[event.key] = event.value;
     }
-    chat.config = chat.config ?? { values: {} };
-    chat.config.values[event.key] = event.value;
     this._broadcastAction(session.resource, {
       type: ActionType.SessionConfigChanged,
-      key: event.key,
-      value: event.value,
+      config: { [event.key]: event.value },
     });
-    this._broadcastAction(event.chatUri, {
-      type: ActionType.ChatConfigChanged,
-      key: event.key,
-      value: event.value,
-    });
+    if (chat.config) {
+      chat.config.values[event.key] = event.value;
+      this._broadcastAction(event.chatUri, {
+        type: ActionType.ChatConfigChanged,
+        config: { [event.key]: event.value },
+      });
+    }
   }
 
   private _handlePermissionCleared(event: AgentPermissionClearedEvent): void {
