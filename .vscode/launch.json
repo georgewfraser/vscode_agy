@@ -2,7 +2,7 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Run Extension (Editor Window - Insiders)",
+      "name": "Run Antigravity Agent",
       "type": "extensionHost",
       "request": "launch",
       "args": [
@@ -10,23 +10,9 @@
         "--enable-proposed-api=local.vscode-antigravity-agent"
       ],
       "outFiles": [
-        "${workspaceFolder}/dist/**/*.js"
+        "${workspaceFolder}/out/**/*.js"
       ],
-      "preLaunchTask": "${defaultBuildTask}"
-    },
-    {
-      "name": "Run Extension (Agents Window - Insiders)",
-      "type": "extensionHost",
-      "request": "launch",
-      "args": [
-        "--extensionDevelopmentPath=${workspaceFolder}",
-        "--enable-proposed-api=local.vscode-antigravity-agent",
-        "${env:HOME}/Library/Application Support/Code - Insiders/User/agent-sessions.code-workspace"
-      ],
-      "outFiles": [
-        "${workspaceFolder}/dist/**/*.js"
-      ],
-      "preLaunchTask": "${defaultBuildTask}"
+      "preLaunchTask": "Compile extension"
     }
   ]
 }

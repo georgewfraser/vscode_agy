@@ -1,119 +1,71 @@
-# Antigravity Custom Agent for VS Code Insiders
+# Antigravity Chat for VS Code
 
-A VS Code extension that integrates **Google Antigravity** (`agy acp`) as a custom agent in **VS Code Insiders** — both in the standalone **Agents Window** and in the **Editor Window Chat** panel — using the `remoteAgentHost` proposed API and the **Agent Host Protocol (AHP) 1.0.0**.
+A lightweight VS Code extension that integrates **Google Antigravity** (`agy acp`) directly into **VS Code's native Editor Chat UI** using the proposed `chatSessionsProvider`, `chatProvider`, and `chatParticipantAdditions` APIs (modeled on [fivetran/dog-agent-demo](https://github.com/fivetran/dog-agent-demo)).
+
+Antigravity runs directly against your local `file://` workspace in the regular Editor Window — no Remote Agent Host or Agents Window required.
 
 ## Prerequisites
 
-- **VS Code Insiders** (`1.150.0-insider` or later)
-- **Node.js** `20+` and `npm`
+- **VS Code Insiders** (`1.145.0` or later)
+- **Node.js** `22+` and `npm`
 - **Antigravity CLI (`agy`)** installed and signed in (auto-discovered at `~/.gemini/bin/agy` or on `PATH`; override via `antigravityAgent.cliExecutable`)
 
-## Build & Install
+## Run in Development Mode
 
-### Option 1: One-command build & install (recommended)
+```sh
+npm install
+npm run dev:insiders
+```
 
-```bash
-git clone https://github.com/georgewfraser/vscode_agy.git
-cd vscode_agy
+In the development window, open the Command Palette and run **Chat: New Antigravity Session**, or pick **Antigravity** from the Chat panel's session type picker. You can also launch with **F5** (`Run Antigravity Agent`).
+
+## Install into VS Code Insiders (or Stable)
+
+```sh
 npm install
 npm run install:insiders
 ```
 
-This builds the production bundle, packages a `.vsix`, installs it into VS Code Insiders, and adds `"local.vscode-antigravity-agent"` to `~/.vscode-insiders/argv.json` under `"enable-proposed-api"`.
+For stable VS Code, run `npm run install:vscode`. The installer compiles and packages a local `.vsix`, installs it, and adds `"local.vscode-antigravity-agent"` to `enable-proposed-api` in `~/.vscode-insiders/argv.json` (preserving comments and saving `argv.json.bak` on first edit).
 
-After installing, **fully quit and reopen VS Code Insiders**.
+**Fully quit and reopen VS Code afterward**, then run **Chat: New Antigravity Session**.
 
-### Option 2: Manual VSIX build & install
+To package a `.vsix` without installing or modifying `argv.json`:
 
-```bash
-npm install
+```sh
 npm run package:vsix
-code-insiders --install-extension vscode-antigravity-agent-0.1.0.vsix --force
 ```
 
-Then enable the `remoteAgentHost` proposed API in `~/.vscode-insiders/argv.json` (open via **Preferences: Configure Runtime Arguments** in VS Code Insiders):
+## Features
 
-```jsonc
-{
-  "enable-proposed-api": [
-    "local.vscode-antigravity-agent"
-  ]
-}
-```
+- **Native Editor Chat integration:** Runs in your local `file://` workspace so TypeScript, Pylance, Ruff, diagnostics, and editor features work normally.
+- **Model & Effort Level picker:** Exposes discovered `agy` model families with per-model effort levels (`Low` / `Medium` / `High` / `Extra High` / `Max`) in VS Code's native model picker.
+- **Mode & Permissions pickers:** Switch between `Interactive` and `Plan` modes and `Request review` / `Auto` / `Turbo` permission presets right in the Chat input bar (defaulting to whatever is configured in `agy`).
+- **Live streaming UI:** Renders collapsible thinking blocks, live-updating tool invocation cards, `update_steps` checklists, and inline Question Carousels for `ask_question` and tool approvals.
+- **Saved `agy` sessions:** Lists saved Antigravity sessions in the Chat Sessions view and restores history when reopened.
 
-Fully quit and reopen VS Code Insiders.
-
-### Option 3: Run from source without installing
-
-```bash
-npm install
-npm run compile
-```
-
-Launch VS Code Insiders with `--extensionDevelopmentPath` and `--enable-proposed-api`:
-
-```bash
-# Editor Window (macOS)
-"/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Code - Insiders" \
-  --extensionDevelopmentPath="$PWD" \
-  --enable-proposed-api=local.vscode-antigravity-agent
-
-# Standalone Agents Window (macOS)
-"/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Code - Insiders" \
-  --extensionDevelopmentPath="$PWD" \
-  --enable-proposed-api=local.vscode-antigravity-agent \
-  "$HOME/Library/Application Support/Code - Insiders/User/agent-sessions.code-workspace"
-```
-
-Or open this repo in VS Code Insiders and press **F5** using the included `.vscode/launch.json` configurations:
-- **Run Extension (Editor Window - Insiders)**
-- **Run Extension (Agents Window - Insiders)**
-
-## Usage
-
-Once active, the extension starts a local loopback AHP WebSocket server (`ws://127.0.0.1:48732`) backed by `agy acp` and registers it with VS Code Insiders:
-
-- **Agents Window:** Open the **Environment** picker (next to **This Computer** / **Cloud**) and choose **Antigravity (Connected)**. Select your workspace folder, model family & effort level, execution **Mode** (`Interactive` / `Plan`), and **Permissions** (`Default permissions` / `Allow all`).
-- **Editor Window Chat:** Open the Chat panel's harness/target picker and select **Antigravity [Antigravity]**.
-
-### Features
-
-- **Native Mode & Permissions pickers:** Switch between `Interactive` and `Plan` modes (with interactive **Plan Review** cards) and `Default permissions` vs `Allow all` at any time.
-- **Interactive questions & checklists:** Antigravity `ask_question` prompts render as VS Code's native Question Carousel; `update_steps` and ACP `plan` events render as structured progress checklists.
-- **VS Code Client Tools bridge:** Mirrors VS Code's built-in Codex and Claude integrations by bridging `activeClients[].tools` (including VS Code's **Integrated Browser**, **Automations**, **Sessions List**, **Remote Sessions**, **Appearance**, and enabled extension tools) to `agy acp` via an embedded loopback MCP shim and AHP `ToolClientExecution`.
-
-### Commands
-
-- `Antigravity Agent: Show Status` — Inspect server URL, connected clients, active sessions, and CLI path.
-- `Antigravity Agent: Show Logs` — Open the extension's Output channel.
-- `Antigravity Agent: Restart Agent Host` — Restart the embedded AHP server and `agy acp` backend.
-
-### Settings
+## Settings
 
 | Setting | Default | Description |
 |---|---|---|
 | `antigravityAgent.cliExecutable` | `null` | Path to `agy`. When `null`, auto-discovers `~/.gemini/bin/agy` and `PATH`. |
-| `antigravityAgent.hostName` | `"Antigravity"` | Display name of the Antigravity host in VS Code Insiders. |
-| `antigravityAgent.port` | `48732` | Loopback WebSocket port (`0` for ephemeral; falls back to ephemeral if busy). |
-| `antigravityAgent.defaultMode` | `"default"` | Default execution mode (`default`, `accept-edits`, `auto`, `plan`). |
+| `antigravityAgent.defaultPermissions` | `null` | Default permission preset (`request-review`, `auto`, `turbo`). When `null`, inherits from `~/.gemini/antigravity-cli/settings.json`. |
+| `antigravityAgent.defaultMode` | `null` | Override default Antigravity execution mode (`default`, `accept-edits`, `auto`, `plan`). When `null`, inherits from `agy`. |
 | `antigravityAgent.sandbox` | `false` | Pass `--sandbox` to `agy acp`. |
 | `antigravityAgent.dangerouslySkipPermissions` | `false` | Pass `--dangerously-skip-permissions` to `agy acp`. |
 
-## Development & Tests
-
-```bash
-npm run compile      # Type-check + bundle with esbuild
-npm run watch        # Incremental rebuild on save
-npm test             # Run unit + VS Code Insiders integration tests
-```
-
 ## Architecture
 
-Modeled on VS Code's built-in Codex custom agent (`src/vs/platform/agentHost/node/codex/`):
+The entire extension is three TypeScript files with zero runtime npm dependencies:
 
-- `src/antigravity/acpClient.ts` — JSON-RPC 2.0 over NDJSON stdio client for `agy acp`.
-- `src/antigravity/eventMapper.ts` — Translates ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`, `usage_update`, `session_info_update`) and `session/request_permission` requests into AHP `ChatAction`s, `ChatInputRequest` carousels, and checklists.
-- `src/antigravity/antigravityAgent.ts` — Discovers `agy`, probes available models and modes, groups model families with effort-level `configSchema`, and manages sessions, turns, interactive question/plan-review loops, cancellation, and permissions.
-- `src/server/clientToolBridge.ts` & `src/server/mcpBridgeProcess.ts` — Loopback HTTP bridge and standalone stdio MCP shim (`dist/mcp-bridge.js`) that expose VS Code's `activeClients[].tools` (Integrated Browser, Automations, extension tools, etc.) to `agy acp`, sanitizing schemas for Gemini function calling and converting multimodal tool outputs (including screenshots).
-- `src/server/ahpServer.ts` — Embedded loopback AHP 1.0.0 WebSocket server with connection-token auth, state snapshots, action broadcasting, `ToolClientExecution` orchestration, and local filesystem `resource*` RPCs.
-- `src/extension.ts` — Starts the server on `onStartupFinished` and registers it via `vscode.chat.registerRemoteAgentHost`.
+- [src/acpClient.ts](src/acpClient.ts) — JSON-RPC 2.0 over NDJSON stdio client for `agy acp`.
+- [src/antigravityChat.ts](src/antigravityChat.ts) — Manages `agy acp`, model catalog discovery, session history replay, and streams ACP updates directly to VS Code's `ChatResponseStream`.
+- [src/extension.ts](src/extension.ts) — Registers the `LanguageModelChatProvider`, `ChatParticipant`, `ChatSessionItemController`, and `ChatSessionContentProvider`.
+
+## Tests
+
+```sh
+npm run compile         # Type-check and emit out/*.js
+npm run test:installer  # Test argv.json & VSIX installer logic
+npm test                # Run installer tests + VS Code Insiders integration tests
+```

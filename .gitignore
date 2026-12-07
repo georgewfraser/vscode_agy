@@ -1,6 +1,6 @@
 node_modules/
-dist/
 out/
+.vscode-dev/
 .vscode-test/
 reference/
 *.vsix

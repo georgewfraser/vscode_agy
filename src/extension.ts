@@ -1,168 +1,317 @@
-import * as os from 'os';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { AntigravityAgent, resolveAgyExecutable } from './antigravity/antigravityAgent';
-import { AhpWebSocketServer } from './server/ahpServer';
+import {
+  AntigravityChatBackend,
+  CHAT_SESSION_TYPE,
+  readAgyCliSettings,
+  resolveDefaultChatMode,
+  resolveDefaultPermissionPreset,
+  type AntigravityChatMode,
+  type AntigravityConfig,
+  type AntigravityPermissionPreset,
+} from './antigravityChat';
 
-export interface AntigravityExtensionStatus {
-  readonly running: boolean;
-  readonly address: string | undefined;
-  readonly hostName: string;
-  readonly cliExecutable: string;
-  readonly modelCount: number;
-  readonly connectedClients: number;
-  readonly remoteAgentHostRegistered: boolean;
+export interface CompletedTurnEvent {
+  readonly sessionId: string;
+  readonly text: string;
+  readonly error?: string;
 }
 
-class AntigravityHostController implements vscode.Disposable {
-  private _agent: AntigravityAgent | undefined;
-  private _server: AhpWebSocketServer | undefined;
-  private _remoteHostRegistration: vscode.Disposable | undefined;
-  private _statusBar: vscode.StatusBarItem;
-  private _hostName = 'Antigravity';
-  private _cliExecutable = 'agy';
-
-  constructor(private readonly _output: vscode.OutputChannel) {
-    this._statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    this._statusBar.command = 'antigravity-agent.status';
-    this._statusBar.text = '$(sparkle) Antigravity: Starting…';
-    this._statusBar.show();
-  }
-
-  getStatus(): AntigravityExtensionStatus {
-    return {
-      running: Boolean(this._server?.address),
-      address: this._server?.address,
-      hostName: this._hostName,
-      cliExecutable: this._cliExecutable,
-      modelCount: this._agent?.models.length ?? 0,
-      connectedClients: this._server?.connectedClientCount ?? 0,
-      remoteAgentHostRegistered: Boolean(this._remoteHostRegistration),
-    };
-  }
-
-  async start(): Promise<void> {
-    this.stop();
-
-    const cfg = vscode.workspace.getConfiguration('antigravityAgent');
-    const configuredCli = cfg.get<string | null>('cliExecutable') ?? null;
-    this._cliExecutable = resolveAgyExecutable(configuredCli);
-    this._hostName = cfg.get<string>('hostName') || 'Antigravity';
-    const port = cfg.get<number>('port') ?? 48732;
-    const defaultMode = cfg.get<string>('defaultMode') ?? 'default';
-    const sandbox = cfg.get<boolean>('sandbox') ?? false;
-    const dangerouslySkipPermissions = cfg.get<boolean>('dangerouslySkipPermissions') ?? false;
-    const defaultWorkingDirectory =
-      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
-
-    const log = (line: string) => this._output.appendLine(`[${new Date().toISOString()}] ${line}`);
-
-    log(`Starting Antigravity Agent Host (cli=${this._cliExecutable}, port=${port}, mode=${defaultMode})`);
-
-    const agent = new AntigravityAgent(
-      {
-        cliExecutable: this._cliExecutable,
-        defaultMode,
-        sandbox,
-        dangerouslySkipPermissions,
-        defaultWorkingDirectory,
-      },
-      log,
-    );
-
-    const server = new AhpWebSocketServer(agent, { port }, log);
-    this._agent = agent;
-    this._server = server;
-
-    const address = await server.start();
-
-    // Discover Antigravity models and capabilities asynchronously (or right away)
-    try {
-      await agent.initialize();
-      log(`Discovered ${agent.models.length} Antigravity models`);
-    } catch (err) {
-      log(
-        `Warning: Antigravity CLI initialization failed (${err instanceof Error ? err.message : String(err)}). ` +
-          `Server is running and will retry on first session.`,
-      );
-    }
-
-    // Register with VS Code Insiders Agents view & Chat via proposed `remoteAgentHost` API
-    if (typeof vscode.chat?.registerRemoteAgentHost === 'function') {
-      this._remoteHostRegistration = vscode.chat.registerRemoteAgentHost({
-        name: this._hostName,
-        address,
-        connectionToken: server.connectionToken,
-      });
-      log(`Registered remote agent host "${this._hostName}" at ${address}`);
-      this._statusBar.text = `$(sparkle) Antigravity (${agent.models.length} models)`;
-      this._statusBar.tooltip = `Antigravity Agent Host running at ${address}\nCLI: ${this._cliExecutable}`;
-    } else {
-      log(
-        'WARNING: vscode.chat.registerRemoteAgentHost is unavailable. ' +
-          'Make sure VS Code Insiders is launched with `--enable-proposed-api=local.vscode-antigravity-agent`.',
-      );
-      this._statusBar.text = '$(warning) Antigravity (Proposed API disabled)';
-      this._statusBar.tooltip =
-        'Launch VS Code Insiders with --enable-proposed-api=local.vscode-antigravity-agent';
-    }
-  }
-
-  stop(): void {
-    this._remoteHostRegistration?.dispose();
-    this._remoteHostRegistration = undefined;
-    this._server?.dispose();
-    this._server = undefined;
-    this._agent?.dispose();
-    this._agent = undefined;
-  }
-
-  dispose(): void {
-    this.stop();
-    this._statusBar.dispose();
-  }
+export interface AntigravityExtensionApi {
+  readonly backend: AntigravityChatBackend;
+  readonly controller: vscode.ChatSessionItemController;
+  readonly onDidCompleteTurn: vscode.Event<CompletedTurnEvent>;
 }
 
-let controller: AntigravityHostController | undefined;
+function readConfig(): AntigravityConfig {
+  const cfg = vscode.workspace.getConfiguration('antigravityAgent');
+  const rawPerms = cfg.get<string | null>('defaultPermissions', null);
+  const defaultPermissions: AntigravityPermissionPreset | null =
+    rawPerms === 'request-review' || rawPerms === 'auto' || rawPerms === 'turbo' ? rawPerms : null;
+  return {
+    cliExecutable: cfg.get<string | null>('cliExecutable', null),
+    defaultMode: cfg.get<string | null>('defaultMode', null),
+    defaultPermissions,
+    sandbox: cfg.get<boolean>('sandbox', false),
+    dangerouslySkipPermissions: cfg.get<boolean>('dangerouslySkipPermissions', false),
+  };
+}
 
-export async function activate(context: vscode.ExtensionContext): Promise<AntigravityExtensionStatus> {
+function getWorkspaceCwd(): string {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  return folder?.uri.scheme === 'file' ? folder.uri.fsPath : os.homedir();
+}
+
+function sessionIdFromUri(uri: vscode.Uri | undefined): string | undefined {
+  if (!uri) {
+    return undefined;
+  }
+  const raw = uri.path.replace(/^\/+/, '');
+  return raw || undefined;
+}
+
+function parsePermissionPreset(raw: string | undefined, fallback: AntigravityPermissionPreset): AntigravityPermissionPreset {
+  if (raw === 'request-review' || raw === 'auto' || raw === 'turbo') {
+    return raw;
+  }
+  return fallback;
+}
+
+function createOptionGroups(
+  cfg: AntigravityConfig,
+  backend: AntigravityChatBackend,
+  previous?: vscode.ChatSessionInputState,
+): vscode.ChatSessionProviderOptionGroup[] {
+  const agySettings = readAgyCliSettings();
+  const defaultMode = resolveDefaultChatMode(cfg, agySettings, backend.defaultAcpModeId);
+  const defaultPerms = resolveDefaultPermissionPreset(cfg, agySettings, backend.modes, backend.defaultAcpModeId);
+
+  const prevMode = previous?.groups.find((g) => g.id === 'mode')?.selected?.id;
+  const prevPerms = previous?.groups.find((g) => g.id === 'permissions')?.selected?.id;
+
+  const modeItems: vscode.ChatSessionProviderOptionItem[] = [
+    { id: 'interactive', name: 'Interactive', description: 'Execute tasks interactively with Antigravity.', default: defaultMode !== 'plan' },
+    { id: 'plan', name: 'Plan', description: 'Plan carefully before making edits or running commands.', default: defaultMode === 'plan' },
+  ];
+  const selectedMode = modeItems.find((i) => i.id === prevMode) ?? modeItems.find((i) => i.default) ?? modeItems[0];
+
+  const permItems: vscode.ChatSessionProviderOptionItem[] = [
+    {
+      id: 'request-review',
+      name: 'Request review',
+      description: 'Ask before file edits, terminal commands, and external actions.',
+      icon: new vscode.ThemeIcon('shield'),
+      default: defaultPerms === 'request-review',
+    },
+    {
+      id: 'auto',
+      name: 'Auto',
+      description: 'Auto-approve workspace edits and safe commands; ask before irreversible actions.',
+      icon: new vscode.ThemeIcon('sparkle'),
+      default: defaultPerms === 'auto',
+    },
+    {
+      id: 'turbo',
+      name: 'Turbo',
+      description: 'Auto-approve all edits, commands, and tool calls without asking.',
+      icon: new vscode.ThemeIcon('zap'),
+      default: defaultPerms === 'turbo',
+    },
+  ];
+  const selectedPerm = permItems.find((i) => i.id === prevPerms) ?? permItems.find((i) => i.default) ?? permItems[0];
+
+  return [
+    { id: 'mode', name: 'Mode', icon: new vscode.ThemeIcon('settings'), items: modeItems, selected: selectedMode },
+    { id: 'permissions', name: 'Permissions', icon: new vscode.ThemeIcon('shield'), items: permItems, selected: selectedPerm },
+  ];
+}
+
+export function activate(context: vscode.ExtensionContext): AntigravityExtensionApi {
   const output = vscode.window.createOutputChannel('Antigravity Agent');
-  controller = new AntigravityHostController(output);
+  const log = (line: string) => output.appendLine(`${new Date().toISOString()} ${line}`);
+  const backend = new AntigravityChatBackend(readConfig(), log, getWorkspaceCwd);
+  const onDidCompleteTurn = new vscode.EventEmitter<CompletedTurnEvent>();
+  const liveItems = new Map<string, vscode.ChatSessionItem>();
+
+  // Kick off async model discovery so the native model picker populates right away.
+  void backend.ensureCatalog().catch((err) => {
+    log(`[Antigravity] Initial catalog discovery failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
+
+  // Register Antigravity models scoped to the 'antigravity' chat session type.
+  const modelProvider = vscode.lm.registerLanguageModelChatProvider(CHAT_SESSION_TYPE, {
+    onDidChangeLanguageModelChatInformation: backend.onDidChangeModels,
+    provideLanguageModelChatInformation: async () => {
+      await backend.ensureCatalog().catch(() => {});
+      return [...backend.models];
+    },
+    provideTokenCount: async (_model, text) => Math.ceil(String(text).length / 4),
+    provideLanguageModelChatResponse: async (_model, _messages, _options, progress) => {
+      progress.report(
+        new vscode.LanguageModelTextPart('Use "Chat: New Antigravity Session" to chat with Antigravity.'),
+      );
+    },
+  });
+
+  // Main request handler bridging VS Code Editor Chat turns to `agy acp`.
+  const handleRequest: vscode.ChatRequestHandler = async (request, chatContext, stream, token) => {
+    const sessionItem = chatContext.chatSessionContext?.chatSessionItem;
+    const sessionUri = sessionItem?.resource;
+    let sessionId = sessionIdFromUri(sessionUri);
+    if (!sessionId) {
+      sessionId = await backend.createSession(getWorkspaceCwd());
+    }
+
+    const groups = chatContext.chatSessionContext?.inputState?.groups ?? [];
+    const cfg = readConfig();
+    const agySettings = readAgyCliSettings();
+    const defaultPerms = resolveDefaultPermissionPreset(cfg, agySettings, backend.modes, backend.defaultAcpModeId);
+    const mode: AntigravityChatMode = groups.find((g) => g.id === 'mode')?.selected?.id === 'plan' ? 'plan' : 'interactive';
+    const permissions = parsePermissionPreset(groups.find((g) => g.id === 'permissions')?.selected?.id, defaultPerms);
+
+    const trackedItem = (sessionUri ? controller.items.get(sessionUri) : undefined) ?? liveItems.get(sessionId);
+    const startedAt = Date.now();
+    if (trackedItem) {
+      trackedItem.status = vscode.ChatSessionStatus.InProgress;
+      trackedItem.timing = {
+        created: trackedItem.timing?.created ?? startedAt,
+        lastRequestStarted: startedAt,
+      };
+    }
+
+    log(`[Antigravity] handleRequest session=${sessionId} model=${request.model?.id ?? 'default'} mode=${mode} permissions=${permissions}`);
+    try {
+      const text = await backend.sendTurn({
+        sessionId,
+        request,
+        mode,
+        permissions,
+        stream,
+        token,
+        onTitle: (title) => {
+          if (trackedItem) {
+            trackedItem.label = title;
+          }
+        },
+      });
+      if (trackedItem) {
+        trackedItem.status = vscode.ChatSessionStatus.Completed;
+        trackedItem.timing = {
+          created: trackedItem.timing?.created ?? startedAt,
+          lastRequestStarted: startedAt,
+          lastRequestEnded: Date.now(),
+        };
+      }
+      onDidCompleteTurn.fire({ sessionId, text });
+      return {};
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`[Antigravity] Turn error: ${message}`);
+      if (trackedItem) {
+        trackedItem.status = vscode.ChatSessionStatus.Failed;
+        trackedItem.timing = {
+          created: trackedItem.timing?.created ?? startedAt,
+          lastRequestStarted: startedAt,
+          lastRequestEnded: Date.now(),
+        };
+      }
+      onDidCompleteTurn.fire({ sessionId, text: '', error: message });
+      return { errorDetails: { message } };
+    }
+  };
+
+  const agent = vscode.chat.createChatParticipant(CHAT_SESSION_TYPE, handleRequest);
+  agent.iconPath = new vscode.ThemeIcon('sparkle');
+
+  // Manage Antigravity sessions in VS Code's native Chat Sessions list.
+  const controller = vscode.chat.createChatSessionItemController(CHAT_SESSION_TYPE, async () => {
+    const sessions = await backend.listSessions();
+    const workspaceCwd = getWorkspaceCwd();
+    const byId = new Map<string, vscode.ChatSessionItem>();
+
+    for (const entry of sessions) {
+      const existing = liveItems.get(entry.sessionId);
+      if (existing) {
+        if (entry.title?.trim() && existing.label !== entry.title.trim()) {
+          existing.label = entry.title.trim();
+        }
+        byId.set(entry.sessionId, existing);
+        continue;
+      }
+      const uri = vscode.Uri.from({ scheme: CHAT_SESSION_TYPE, path: `/${entry.sessionId}` });
+      const item = controller.createChatSessionItem(uri, entry.title?.trim() || 'Antigravity Session');
+      item.iconPath = new vscode.ThemeIcon('sparkle');
+      item.status = vscode.ChatSessionStatus.Completed;
+      if (entry.cwd && entry.cwd !== workspaceCwd) {
+        item.description = path.basename(entry.cwd);
+      }
+      if (entry.updatedAt) {
+        const ms = Date.parse(entry.updatedAt);
+        if (!Number.isNaN(ms)) {
+          item.timing = { created: ms, lastRequestEnded: ms };
+        }
+      }
+      byId.set(entry.sessionId, item);
+    }
+
+    // Preserve any newly created / active live sessions not yet returned by `session/list`.
+    for (const [id, item] of liveItems) {
+      if (!byId.has(id)) {
+        byId.set(id, item);
+      }
+    }
+
+    controller.items.replace([...byId.values()]);
+  });
+
+  controller.newChatSessionItemHandler = async ({ request }) => {
+    const acpSessionId = await backend.createSession(getWorkspaceCwd());
+    const uri = vscode.Uri.from({ scheme: CHAT_SESSION_TYPE, path: `/${acpSessionId}` });
+    const label = request.prompt.trim().slice(0, 60) || 'Antigravity Session';
+    const item = controller.createChatSessionItem(uri, label);
+    item.iconPath = new vscode.ThemeIcon('sparkle');
+    item.status = vscode.ChatSessionStatus.InProgress;
+    item.timing = { created: Date.now() };
+    liveItems.set(acpSessionId, item);
+    return item;
+  };
+
+  controller.getChatSessionInputState = (_sessionResource, { previousInputState }) => {
+    return controller.createChatSessionInputState(createOptionGroups(readConfig(), backend, previousInputState));
+  };
+
+  const contentProvider = vscode.chat.registerChatSessionContentProvider(
+    CHAT_SESSION_TYPE,
+    {
+      provideChatSessionContent: async (resource, _token, { inputState }) => {
+        const options: Record<string, string> = {};
+        for (const group of inputState.groups) {
+          if (group.selected) {
+            options[group.id] = group.selected.id;
+          }
+        }
+        const sessionId = sessionIdFromUri(resource);
+        if (!sessionId) {
+          return { history: [], options, requestHandler: handleRequest };
+        }
+        const loaded = await backend.loadSessionHistory(sessionId, CHAT_SESSION_TYPE, getWorkspaceCwd());
+        return {
+          title: loaded.title,
+          history: loaded.history,
+          options,
+          requestHandler: handleRequest,
+        };
+      },
+    },
+    agent,
+    { supportsInterruptions: true },
+  );
 
   context.subscriptions.push(
     output,
+    backend,
+    onDidCompleteTurn,
+    modelProvider,
+    agent,
     controller,
-    vscode.commands.registerCommand('antigravity-agent.status', () => {
-      const status = controller?.getStatus();
-      if (status) {
-        const msg = status.running
-          ? `Antigravity Agent Host is running at ${status.address} (${status.modelCount} models, ${status.connectedClients} VS Code client(s), remoteAgentHost=${status.remoteAgentHostRegistered ? 'registered' : 'unavailable'})`
-          : 'Antigravity Agent Host is not running.';
-        void vscode.window.showInformationMessage(msg, 'Show Logs').then((choice) => {
-          if (choice === 'Show Logs') {
-            output.show(true);
-          }
-        });
+    contentProvider,
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('antigravityAgent')) {
+        backend.updateConfig(readConfig());
       }
-      return status;
     }),
-    vscode.commands.registerCommand('antigravity-agent.showLogs', () => {
-      output.show(true);
-    }),
-    vscode.commands.registerCommand('antigravity-agent.restart', async () => {
-      await controller?.start();
-      const status = controller?.getStatus();
-      void vscode.window.showInformationMessage(
-        `Antigravity Agent Host restarted at ${status?.address ?? 'unknown'} (${status?.modelCount ?? 0} models).`,
-      );
-      return status;
+    vscode.commands.registerCommand('antigravity-agent.newSession', () =>
+      vscode.commands.executeCommand(`workbench.action.chat.openNewChatSessionInPlace.${CHAT_SESSION_TYPE}`, 'editor'),
+    ),
+    vscode.commands.registerCommand('antigravity-agent.showLogs', () => output.show(true)),
+    vscode.commands.registerCommand('antigravity-agent.restart', () => {
+      liveItems.clear();
+      backend.restart();
+      void backend.ensureCatalog();
+      void vscode.window.showInformationMessage('Antigravity backend restarted.');
     }),
   );
 
-  await controller.start();
-  return controller.getStatus();
-}
-
-export function deactivate(): void {
-  controller?.dispose();
-  controller = undefined;
+  return { backend, controller, onDidCompleteTurn: onDidCompleteTurn.event };
 }
