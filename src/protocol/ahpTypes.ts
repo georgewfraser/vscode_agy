@@ -278,10 +278,19 @@ export interface ProjectInfo {
   displayName: string;
 }
 
+export interface ToolDefinition {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface SessionActiveClient {
   clientId: string;
   displayName?: string;
-  tools: unknown[];
+  tools: ToolDefinition[];
   customizations?: unknown[];
 }
 
@@ -332,11 +341,21 @@ export interface ToolCallResult {
   error?: { message: string; code?: string };
 }
 
+export const enum ToolCallContributorKind {
+  Client = 'client',
+  MCP = 'mcp',
+}
+
+export type ToolCallContributor =
+  | { readonly kind: ToolCallContributorKind.Client; readonly clientId: string }
+  | { readonly kind: ToolCallContributorKind.MCP; readonly serverName: string };
+
 export interface ToolCallState {
   toolCallId: string;
   toolName: string;
   displayName: string;
   intention?: string;
+  contributor?: ToolCallContributor;
   status: ToolCallStatus;
   invocationMessage?: StringOrMarkdown;
   partialInput?: string;
@@ -467,6 +486,15 @@ export interface SessionToolConfirmationRequest {
   toolCall: ToolCallState;
 }
 
+export interface SessionToolClientExecutionRequest {
+  id: string;
+  kind: 'toolClientExecution';
+  chat: AhpUri;
+  turnId: string;
+  clientId: string;
+  toolCall: ToolCallState;
+}
+
 export interface SessionChatInputRequest {
   id: string;
   kind: 'chatInput';
@@ -474,7 +502,10 @@ export interface SessionChatInputRequest {
   request: ChatInputRequest;
 }
 
-export type SessionInputRequest = SessionToolConfirmationRequest | SessionChatInputRequest;
+export type SessionInputRequest =
+  | SessionToolConfirmationRequest
+  | SessionToolClientExecutionRequest
+  | SessionChatInputRequest;
 
 export interface SessionConfigState {
   schema: ConfigSchema;

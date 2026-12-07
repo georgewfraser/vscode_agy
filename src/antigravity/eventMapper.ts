@@ -17,6 +17,7 @@ import {
   type ToolResultContent,
 } from '../protocol/ahpTypes';
 import type { AcpPermissionOption, AcpRequestPermissionParams } from './acpClient';
+import { VSCODE_MCP_TOOL_PREFIX } from '../server/clientToolBridge';
 
 /**
  * Stateful mapper translating Antigravity ACP `session/update` events and
@@ -60,6 +61,7 @@ export interface AntigravityTurnMapState {
     readonly questions: readonly ParsedAskQuestion[];
   };
   readonly handledQuestionToolCallIds: Set<string>;
+  readonly suppressedToolCallIds: Set<string>;
   suppressPostQuestionMarkdown: boolean;
   syntheticPlanToolId?: string;
   readonly tools: Map<string, AntigravityToolTrack>;
@@ -76,6 +78,7 @@ export function createTurnMapState(turnId: string): AntigravityTurnMapState {
     accumulatedMarkdown: '',
     pendingQuestions: undefined,
     handledQuestionToolCallIds: new Set(),
+    suppressedToolCallIds: new Set(),
     suppressPostQuestionMarkdown: false,
     syntheticPlanToolId: undefined,
     tools: new Map(),
@@ -633,6 +636,17 @@ export function mapAcpSessionUpdate(
       }
 
       const rawName = typeof update.name === 'string' ? update.name : undefined;
+
+      // Suppress duplicate ACP tool cards for VS Code client tools bridged through our
+      // `vscode` MCP server — AhpWebSocketServer renders them directly as native client-owned
+      // tool calls (`contributor: { kind: 'client', clientId }`).
+      if (
+        (rawName && rawName.startsWith(VSCODE_MCP_TOOL_PREFIX)) ||
+        state.suppressedToolCallIds.has(toolCallId)
+      ) {
+        state.suppressedToolCallIds.add(toolCallId);
+        break;
+      }
 
       // Intercept `ask_question` so we can surface VS Code's native interactive Question Carousel
       // instead of a generic "Run ask_question" tool call.

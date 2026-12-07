@@ -50,6 +50,7 @@ import {
   resetTurnPromptSegment,
   type AntigravityTurnMapState,
 } from './eventMapper';
+import { VSCODE_MCP_TOOL_PREFIX, type AcpMcpServerSpec } from '../server/clientToolBridge';
 
 const execFileAsync = promisify(execFile);
 
@@ -391,9 +392,11 @@ export class AntigravityAgent extends EventEmitter {
     workingDirectory?: AhpUri;
     config?: Record<string, unknown>;
     existingAcpSessionId?: string;
+    mcpServers?: readonly AcpMcpServerSpec[];
   }): Promise<{ acpSessionId: string; cwd: string }> {
     const client = await this._ensureClient();
     const cwd = uriToFsPath(options.workingDirectory, this.defaultWorkingDirectory);
+    const mcpServers = options.mcpServers ? [...options.mcpServers] : [];
 
     let acpSessionId = options.existingAcpSessionId;
     let currentModelId = this._defaultModelId;
@@ -411,13 +414,13 @@ export class AntigravityAgent extends EventEmitter {
       try {
         await client.request('session/resume', { sessionId: acpSessionId, cwd });
       } catch {
-        await client.request('session/load', { sessionId: acpSessionId, cwd, mcpServers: [] });
+        await client.request('session/load', { sessionId: acpSessionId, cwd, mcpServers });
       }
       await this._applyMode(client, acpSessionId, currentModeId);
     } else {
       const res = await client.request<AcpSessionNewResult>('session/new', {
         cwd,
-        mcpServers: [],
+        mcpServers,
       });
       acpSessionId = res.sessionId;
       this._ingestCatalogFromSessionNew(res);
@@ -481,6 +484,7 @@ export class AntigravityAgent extends EventEmitter {
     message: Message;
     workingDirectory?: AhpUri;
     config?: Record<string, unknown>;
+    mcpServers?: readonly AcpMcpServerSpec[];
   }): Promise<void> {
     let binding = this._bindingsByChat.get(options.chatUri);
     if (!binding) {
@@ -489,6 +493,7 @@ export class AntigravityAgent extends EventEmitter {
         chatUri: options.chatUri,
         workingDirectory: options.workingDirectory,
         config: options.config,
+        mcpServers: options.mcpServers,
       });
       binding = this._bindingsByChat.get(options.chatUri)!;
     }
@@ -1304,8 +1309,15 @@ export class AntigravityAgent extends EventEmitter {
       };
     }
 
+    // Always auto-approve calls to our bridged VS Code client-tool MCP server on the ACP side,
+    // because VS Code itself handles tool confirmation (or pre-approval under Allow all)
+    // when executing the tool via AHP `ToolClientExecution`.
+    const isBridgedVsCodeTool =
+      Boolean(params.toolCall.name?.startsWith(VSCODE_MCP_TOOL_PREFIX)) ||
+      Boolean(params.toolCall.title?.includes(VSCODE_MCP_TOOL_PREFIX));
+
     // Honor session-level autoApprove permissions immediately when configured
-    const shouldAutoApprove = binding.autoApprove === 'autoApprove';
+    const shouldAutoApprove = isBridgedVsCodeTool || binding.autoApprove === 'autoApprove';
     if (shouldAutoApprove) {
       const allowOpt =
         params.options?.find((o) => o.kind === 'allow_always') ??
@@ -1313,7 +1325,7 @@ export class AntigravityAgent extends EventEmitter {
         params.options?.find((o) => o.kind.startsWith('allow'));
       if (allowOpt) {
         this._log(
-          `[AntigravityAgent] Auto-approved tool ${params.toolCall.toolCallId} (${params.toolCall.kind ?? 'tool'}) under autoApprove=${binding.autoApprove}`,
+          `[AntigravityAgent] Auto-approved tool ${params.toolCall.toolCallId} (${params.toolCall.name ?? params.toolCall.kind ?? 'tool'}) (${isBridgedVsCodeTool ? 'vscode client tool' : `autoApprove=${binding.autoApprove}`})`,
         );
         return {
           result: {

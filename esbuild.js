@@ -25,25 +25,35 @@ const esbuildProblemMatcherPlugin = {
 };
 
 async function main() {
-  const ctx = await esbuild.context({
-    entryPoints: ['src/extension.ts'],
+  const shared = {
     bundle: true,
     format: 'cjs',
     minify: production,
     sourcemap: !production,
     sourcesContent: false,
     platform: 'node',
-    outfile: 'dist/extension.js',
-    external: ['vscode'],
     logLevel: 'silent',
     plugins: [esbuildProblemMatcherPlugin],
+  };
+
+  const extCtx = await esbuild.context({
+    ...shared,
+    entryPoints: ['src/extension.ts'],
+    outfile: 'dist/extension.js',
+    external: ['vscode'],
+  });
+
+  const bridgeCtx = await esbuild.context({
+    ...shared,
+    entryPoints: ['src/server/mcpBridgeProcess.ts'],
+    outfile: 'dist/mcp-bridge.js',
   });
 
   if (watch) {
-    await ctx.watch();
+    await Promise.all([extCtx.watch(), bridgeCtx.watch()]);
   } else {
-    await ctx.rebuild();
-    await ctx.dispose();
+    await Promise.all([extCtx.rebuild(), bridgeCtx.rebuild()]);
+    await Promise.all([extCtx.dispose(), bridgeCtx.dispose()]);
   }
 }
 

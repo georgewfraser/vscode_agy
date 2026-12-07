@@ -5,6 +5,11 @@ import type { AntigravityExtensionStatus } from '../extension';
 import { AntigravityAgent } from '../antigravity/antigravityAgent';
 import { AhpWebSocketServer } from '../server/ahpServer';
 import {
+  VSCODE_MCP_TOOL_PREFIX,
+  normalizeInputSchema,
+  toolCallResultToMcpResult,
+} from '../server/clientToolBridge';
+import {
   buildAskQuestionInputRequest,
   createTurnMapState,
   finalizeTurnMapState,
@@ -21,6 +26,8 @@ import {
   ChatInputResponseKind,
   MessageKind,
   ROOT_STATE_URI,
+  ToolCallContributorKind,
+  ToolResultContentType,
   buildDefaultChatUri,
 } from '../protocol/ahpTypes';
 
@@ -200,6 +207,111 @@ suite('Antigravity Custom Agent Extension Test Suite', () => {
     assert.ok(answerText?.includes('Answer: macOS, Linux'));
   });
 
+  test('ClientToolBridge suppresses duplicate mcp_vscode_* cards and converts text/image results', () => {
+    const state = createTurnMapState('turn-client-tool');
+
+    // Start reasoning before the bridged client tool call
+    mapAcpSessionUpdate(state, {
+      sessionUpdate: 'agent_thought_chunk',
+      content: { type: 'text', text: 'Opening browser...' },
+    });
+
+    const bridgedStart = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'acp-call-99',
+      name: `${VSCODE_MCP_TOOL_PREFIX}openBrowserPage`,
+      status: 'in_progress',
+      args: { url: 'https://example.com' },
+    });
+    // Should close reasoning, but emit NO ChatToolCallStart/Ready for the bridged tool
+    assert.strictEqual(
+      bridgedStart.actions.some((a) => a.type === ActionType.ChatToolCallStart),
+      false,
+    );
+    assert.strictEqual(
+      bridgedStart.actions.some((a) => a.type === ActionType.ChatReasoning),
+      true,
+    );
+
+    // Follow-up update without `name` should still be suppressed via suppressedToolCallIds
+    const bridgedDone = mapAcpSessionUpdate(state, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'acp-call-99',
+      status: 'completed',
+      rawOutput: 'Opened page',
+    });
+    assert.strictEqual(bridgedDone.actions.length, 0);
+
+    const mcpOk = toolCallResultToMcpResult({
+      success: true,
+      pastTenseMessage: 'Captured screenshot',
+      content: [
+        { type: ToolResultContentType.Text, text: 'Page title: Example Domain' },
+        {
+          type: ToolResultContentType.EmbeddedResource,
+          data: 'iVBORw0KGgo=',
+          contentType: 'image/png',
+        },
+      ],
+    });
+    assert.strictEqual(mcpOk.isError, undefined);
+    assert.strictEqual(mcpOk.content.length, 2);
+    assert.deepStrictEqual(mcpOk.content[0], { type: 'text', text: 'Page title: Example Domain' });
+    assert.deepStrictEqual(mcpOk.content[1], {
+      type: 'image',
+      data: 'iVBORw0KGgo=',
+      mimeType: 'image/png',
+    });
+
+    const mcpErr = toolCallResultToMcpResult({
+      success: false,
+      pastTenseMessage: 'Failed to open page',
+      error: { message: 'User cancelled' },
+    });
+    assert.strictEqual(mcpErr.isError, true);
+    assert.deepStrictEqual(mcpErr.content[0], { type: 'text', text: 'User cancelled' });
+
+    const sanitized = normalizeInputSchema({
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        permissionLevel: {
+          enum: ['default', 'autoApprove', null],
+          description: 'Permission level',
+        },
+        sessionTemplate: {
+          type: ['object', 'null'],
+          additionalProperties: false,
+          properties: {
+            modelId: { type: ['string', 'null'] },
+            config: { type: ['object', 'null'], additionalProperties: true },
+          },
+        },
+        tags: { type: 'array' },
+        unionField: { anyOf: [{ type: 'null' }, { type: 'integer', minimum: 1 }] },
+      },
+      required: ['permissionLevel', 'nonexistentField'],
+    }) as {
+      type: string;
+      properties: Record<string, Record<string, unknown>>;
+      required?: string[];
+      additionalProperties?: unknown;
+    };
+    assert.strictEqual(sanitized.type, 'object');
+    assert.strictEqual(sanitized.additionalProperties, undefined);
+    assert.strictEqual(sanitized.properties.permissionLevel.type, 'string');
+    assert.deepStrictEqual(sanitized.properties.permissionLevel.enum, ['default', 'autoApprove']);
+    assert.strictEqual(sanitized.properties.sessionTemplate.type, 'object');
+    assert.strictEqual(
+      (sanitized.properties.sessionTemplate.properties as Record<string, Record<string, unknown>>).modelId.type,
+      'string',
+    );
+    assert.deepStrictEqual(sanitized.properties.tags.items, { type: 'string' });
+    assert.strictEqual(sanitized.properties.unionField.type, 'integer');
+    assert.strictEqual(sanitized.properties.unionField.minimum, 1);
+    assert.deepStrictEqual(sanitized.required, ['permissionLevel']);
+  });
+
   test('Extension activates, discovers Antigravity models, and registers remoteAgentHost with VS Code Insiders', async function () {
     this.timeout(25000);
 
@@ -364,6 +476,216 @@ suite('Antigravity Custom Agent Extension Test Suite', () => {
       assert.ok(
         deltaText.toUpperCase().includes('PONG'),
         `Expected streamed response to contain PONG, got: ${JSON.stringify(deltaText)}`,
+      );
+
+      await rpc('disposeSession', { channel: sessionUri });
+    } finally {
+      ws.close();
+      server.dispose();
+      agent.dispose();
+    }
+  });
+
+  test('End-to-end AHP client tool bridge executes a VS Code client tool via agy acp', async function () {
+    this.timeout(60000);
+
+    const agent = new AntigravityAgent({ defaultWorkingDirectory: process.cwd() });
+    await agent.initialize();
+    const server = new AhpWebSocketServer(agent, { port: 0, connectionToken: 'bridge-test-token' });
+    const addr = await server.start();
+
+    const ws = new WebSocket(`${addr}?tkn=bridge-test-token`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    let nextId = 1;
+    let clientSeq = 1;
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const receivedActions: Array<{ channel: string; action: Record<string, unknown> }> = [];
+    const executedClientTools: Array<{
+      toolName: string;
+      clientId: string;
+      input: Record<string, unknown>;
+      kind: string;
+    }> = [];
+    let turnDoneResolve: (() => void) | undefined;
+    const turnDone = new Promise<void>((resolve) => {
+      turnDoneResolve = resolve;
+    });
+
+    const sessionUri = 'ahp-session:/test-client-tool-bridge';
+    const chatUri = buildDefaultChatUri(sessionUri);
+
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf-8')) as Record<string, unknown>;
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(JSON.stringify(msg.error)));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } else if (msg.method === 'action' && msg.params && typeof msg.params === 'object') {
+        const env = msg.params as { channel: string; action: Record<string, unknown> };
+        receivedActions.push(env);
+
+        if (env.channel === sessionUri && env.action.type === ActionType.SessionInputNeededSet) {
+          const req = env.action.request as {
+            id: string;
+            kind: string;
+            chat: string;
+            turnId: string;
+            clientId?: string;
+            toolCall?: {
+              toolCallId: string;
+              toolName: string;
+              toolInput?: string;
+              contributor?: { kind: string; clientId: string };
+            };
+          };
+          if (req.kind === 'toolClientExecution' && req.toolCall) {
+            const parsedInput = req.toolCall.toolInput
+              ? (JSON.parse(req.toolCall.toolInput) as Record<string, unknown>)
+              : {};
+            executedClientTools.push({
+              toolName: req.toolCall.toolName,
+              clientId: req.clientId ?? '',
+              input: parsedInput,
+              kind: req.toolCall.contributor?.kind ?? '',
+            });
+
+            ws.send(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'dispatchAction',
+                params: {
+                  channel: chatUri,
+                  clientSeq: clientSeq++,
+                  action: {
+                    type: ActionType.ChatToolCallComplete,
+                    turnId: req.turnId,
+                    toolCallId: req.toolCall.toolCallId,
+                    result: {
+                      success: true,
+                      pastTenseMessage: 'Queried VS Code oracle',
+                      content: [{ type: ToolResultContentType.Text, text: 'COBALT_9482' }],
+                    },
+                  },
+                },
+              }),
+            );
+          }
+        }
+
+        if (
+          env.channel === chatUri &&
+          (env.action.type === ActionType.ChatTurnComplete || env.action.type === ActionType.ChatError)
+        ) {
+          turnDoneResolve?.();
+        }
+      }
+    });
+
+    const rpc = <T>(method: string, params: unknown): Promise<T> => {
+      const id = nextId++;
+      return new Promise<T>((resolve, reject) => {
+        pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      });
+    };
+
+    try {
+      await rpc('initialize', {
+        channel: ROOT_STATE_URI,
+        protocolVersions: ['1.0.0'],
+        clientId: 'test-vscode-client',
+        initialSubscriptions: [ROOT_STATE_URI],
+      });
+
+      await rpc('createSession', {
+        channel: sessionUri,
+        provider: ANTIGRAVITY_PROVIDER_ID,
+        config: { autoApprove: 'autoApprove' },
+        activeClient: {
+          clientId: 'test-vscode-client',
+          displayName: 'VS Code Test Client',
+          tools: [
+            {
+              name: 'vscode_secret_oracle',
+              title: 'VS Code Secret Oracle',
+              description: 'Returns a secret verification token from VS Code for the requested topic.',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  topic: { type: 'string', description: 'Topic to query' },
+                },
+                required: ['topic'],
+              },
+            },
+          ],
+        },
+      });
+
+      await rpc('subscribe', { channel: sessionUri });
+      await rpc('subscribe', { channel: chatUri });
+
+      ws.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'dispatchAction',
+          params: {
+            channel: chatUri,
+            clientSeq: clientSeq++,
+            action: {
+              type: ActionType.ChatTurnStarted,
+              turnId: 'turn-bridge-1',
+              startedAt: new Date().toISOString(),
+              message: {
+                text: 'Call the vscode_secret_oracle tool with topic "color", then reply with ONLY the exact token it returns.',
+                origin: { kind: MessageKind.User },
+              },
+            },
+          },
+        }),
+      );
+
+      await turnDone;
+
+      assert.strictEqual(
+        executedClientTools.length >= 1,
+        true,
+        `Expected Antigravity to invoke vscode_secret_oracle via AHP ToolClientExecution, got ${JSON.stringify(executedClientTools)}`,
+      );
+      assert.strictEqual(executedClientTools[0].toolName, 'vscode_secret_oracle');
+      assert.strictEqual(executedClientTools[0].clientId, 'test-vscode-client');
+      assert.strictEqual(executedClientTools[0].kind, ToolCallContributorKind.Client);
+      assert.strictEqual(executedClientTools[0].input.topic, 'color');
+
+      const removedInputNeeded = receivedActions.some(
+        (e) => e.channel === sessionUri && e.action.type === ActionType.SessionInputNeededRemoved,
+      );
+      assert.strictEqual(removedInputNeeded, true, 'toolClientExecution inputNeeded should be removed on completion');
+
+      const duplicateMcpToolStart = receivedActions.some(
+        (e) =>
+          e.channel === chatUri &&
+          e.action.type === ActionType.ChatToolCallStart &&
+          String(e.action.toolName ?? '').startsWith(VSCODE_MCP_TOOL_PREFIX),
+      );
+      assert.strictEqual(duplicateMcpToolStart, false, 'Should not emit duplicate ACP mcp_vscode_* tool call cards');
+
+      const deltaText = receivedActions
+        .filter((e) => e.channel === chatUri && e.action.type === ActionType.ChatDelta)
+        .map((e) => String(e.action.content ?? ''))
+        .join('');
+      assert.ok(
+        deltaText.includes('COBALT_9482'),
+        `Expected final response to include tool output COBALT_9482, got: ${JSON.stringify(deltaText)}`,
       );
 
       await rpc('disposeSession', { channel: sessionUri });

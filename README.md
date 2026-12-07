@@ -73,8 +73,14 @@ Or open this repo in VS Code Insiders and press **F5** using the included `.vsco
 
 Once active, the extension starts a local loopback AHP WebSocket server (`ws://127.0.0.1:48732`) backed by `agy acp` and registers it with VS Code Insiders:
 
-- **Agents Window:** Open the **Environment** picker (next to **This Computer** / **Cloud**) and choose **Antigravity (Connected)**. Select your workspace folder, model family & effort level, and execution mode (`default`, `accept-edits`, `auto`, `plan`).
+- **Agents Window:** Open the **Environment** picker (next to **This Computer** / **Cloud**) and choose **Antigravity (Connected)**. Select your workspace folder, model family & effort level, execution **Mode** (`Interactive` / `Plan`), and **Permissions** (`Default permissions` / `Allow all`).
 - **Editor Window Chat:** Open the Chat panel's harness/target picker and select **Antigravity [Antigravity]**.
+
+### Features
+
+- **Native Mode & Permissions pickers:** Switch between `Interactive` and `Plan` modes (with interactive **Plan Review** cards) and `Default permissions` vs `Allow all` at any time.
+- **Interactive questions & checklists:** Antigravity `ask_question` prompts render as VS Code's native Question Carousel; `update_steps` and ACP `plan` events render as structured progress checklists.
+- **VS Code Client Tools bridge:** Mirrors VS Code's built-in Codex and Claude integrations by bridging `activeClients[].tools` (including VS Code's **Integrated Browser**, **Automations**, **Sessions List**, **Remote Sessions**, **Appearance**, and enabled extension tools) to `agy acp` via an embedded loopback MCP shim and AHP `ToolClientExecution`.
 
 ### Commands
 
@@ -106,7 +112,8 @@ npm test             # Run unit + VS Code Insiders integration tests
 Modeled on VS Code's built-in Codex custom agent (`src/vs/platform/agentHost/node/codex/`):
 
 - `src/antigravity/acpClient.ts` — JSON-RPC 2.0 over NDJSON stdio client for `agy acp`.
-- `src/antigravity/eventMapper.ts` — Translates ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `usage_update`, `session_info_update`) and `session/request_permission` requests into AHP `ChatAction`s.
-- `src/antigravity/antigravityAgent.ts` — Discovers `agy`, probes available models and modes, groups model families with effort-level `configSchema`, and manages sessions, turns, cancellation, and permissions.
-- `src/server/ahpServer.ts` — Embedded loopback AHP 1.0.0 WebSocket server with connection-token auth, state snapshots, action broadcasting, and local filesystem `resource*` RPCs.
+- `src/antigravity/eventMapper.ts` — Translates ACP `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`, `plan`, `usage_update`, `session_info_update`) and `session/request_permission` requests into AHP `ChatAction`s, `ChatInputRequest` carousels, and checklists.
+- `src/antigravity/antigravityAgent.ts` — Discovers `agy`, probes available models and modes, groups model families with effort-level `configSchema`, and manages sessions, turns, interactive question/plan-review loops, cancellation, and permissions.
+- `src/server/clientToolBridge.ts` & `src/server/mcpBridgeProcess.ts` — Loopback HTTP bridge and standalone stdio MCP shim (`dist/mcp-bridge.js`) that expose VS Code's `activeClients[].tools` (Integrated Browser, Automations, extension tools, etc.) to `agy acp`, sanitizing schemas for Gemini function calling and converting multimodal tool outputs (including screenshots).
+- `src/server/ahpServer.ts` — Embedded loopback AHP 1.0.0 WebSocket server with connection-token auth, state snapshots, action broadcasting, `ToolClientExecution` orchestration, and local filesystem `resource*` RPCs.
 - `src/extension.ts` — Starts the server on `onStartupFinished` and registers it via `vscode.chat.registerRemoteAgentHost`.

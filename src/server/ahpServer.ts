@@ -18,6 +18,7 @@ import {
   SessionStatus,
   ToolCallCancellationReason,
   ToolCallConfirmationReason,
+  ToolCallContributorKind,
   ToolCallStatus,
   TurnState,
   buildDefaultChatUri,
@@ -36,16 +37,19 @@ import {
   type Message,
   type ProjectInfo,
   type RootState,
+  type SessionInputRequest,
   type SessionState,
   type SessionSummary,
   type Snapshot,
   type StateAction,
+  type ToolCallContributor,
   type ToolCallResult,
   type ToolCallState,
   type ToolResultContent,
   type UsageInfo,
 } from '../protocol/ahpTypes';
 import {
+  ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY,
   AntigravityAgent,
   fsPathToUri,
   uriToFsPath,
@@ -57,6 +61,7 @@ import {
   type AgentProgressEvent,
 } from '../antigravity/antigravityAgent';
 import { mapPermissionOptions } from '../antigravity/eventMapper';
+import { ClientToolBridge, type BridgedClientToolEntry } from './clientToolBridge';
 
 /**
  * Embedded Agent Host Protocol (AHP) 1.0.0 WebSocket server.
@@ -77,6 +82,15 @@ interface StoredSession {
   modifiedAt: string;
   readonly state: SessionState;
   readonly chats: Map<AhpUri, ChatState>;
+}
+
+interface PendingClientToolExecution {
+  readonly toolCallId: string;
+  readonly sessionUri: AhpUri;
+  readonly chatUri: AhpUri;
+  readonly turnId: string;
+  readonly clientId: string;
+  resolve(result: ToolCallResult): void;
 }
 
 export interface AhpServerOptions {
@@ -109,6 +123,8 @@ export class AhpWebSocketServer {
   private readonly _clients = new Set<ConnectedClient>();
   private readonly _sessions = new Map<AhpUri, StoredSession>();
   private readonly _chatToSession = new Map<AhpUri, AhpUri>();
+  private readonly _clientToolBridge: ClientToolBridge;
+  private readonly _pendingClientTools = new Map<string, PendingClientToolExecution>();
   private _disposed = false;
 
   constructor(
@@ -118,6 +134,10 @@ export class AhpWebSocketServer {
   ) {
     this._connectionToken =
       _options.connectionToken ?? crypto.randomBytes(24).toString('base64url');
+    this._clientToolBridge = new ClientToolBridge(
+      (sessionUri, entry, args) => this._executeClientTool(sessionUri, entry, args),
+      this._log,
+    );
     this._wireAgentEvents();
   }
 
@@ -143,6 +163,7 @@ export class AhpWebSocketServer {
 
   async start(): Promise<string> {
     const host = this._options.host ?? '127.0.0.1';
+    await this._clientToolBridge.start();
 
     try {
       await this._listenOn(host, this._options.port);
@@ -166,6 +187,15 @@ export class AhpWebSocketServer {
       return;
     }
     this._disposed = true;
+    for (const [, pending] of this._pendingClientTools) {
+      pending.resolve({
+        success: false,
+        pastTenseMessage: 'Server stopped',
+        error: { message: 'Antigravity AHP server was disposed.', code: 'disposed' },
+      });
+    }
+    this._pendingClientTools.clear();
+    this._clientToolBridge.dispose();
     for (const client of this._clients) {
       try {
         client.ws.close();
@@ -315,6 +345,12 @@ export class AhpWebSocketServer {
           const idx = session.state.activeClients.findIndex((c) => c.clientId === client.clientId);
           if (idx >= 0) {
             session.state.activeClients.splice(idx, 1);
+            this._clientToolBridge.updateSessionClients(session.resource, session.state.activeClients);
+            this._cancelPendingClientTools(
+              (p) => p.sessionUri === session.resource && p.clientId === client.clientId,
+              'The VS Code client disconnected before completing the tool call.',
+              'disconnected',
+            );
             this._broadcastAction(session.resource, {
               type: ActionType.SessionActiveClientRemoved,
               clientId: client.clientId,
@@ -563,13 +599,22 @@ export class AhpWebSocketServer {
           chats: new Map([[defaultChatUri, defaultChatState]]),
         };
 
+        // Register the VS Code client tools MCP bridge for this session before starting ACP
+        const mcpSpec = this._clientToolBridge.ensureSession(sessionUri, activeClients);
+
         // Eagerly create the backing Antigravity ACP session
-        await this._agent.createChatSession({
-          sessionUri,
-          chatUri: defaultChatUri,
-          workingDirectory: primaryWorkingDir,
-          config: mergedConfigValues,
-        });
+        try {
+          await this._agent.createChatSession({
+            sessionUri,
+            chatUri: defaultChatUri,
+            workingDirectory: primaryWorkingDir,
+            config: mergedConfigValues,
+            mcpServers: mcpSpec ? [mcpSpec] : [],
+          });
+        } catch (err) {
+          this._clientToolBridge.removeSession(sessionUri);
+          throw err;
+        }
 
         this._sessions.set(sessionUri, stored);
         this._chatToSession.set(defaultChatUri, sessionUri);
@@ -590,6 +635,12 @@ export class AhpWebSocketServer {
         const sessionUri = typeof p.channel === 'string' ? p.channel : '';
         const stored = this._sessions.get(sessionUri);
         if (stored) {
+          this._cancelPendingClientTools(
+            (pending) => pending.sessionUri === sessionUri,
+            'Session was disposed.',
+            'disposed',
+          );
+          this._clientToolBridge.removeSession(sessionUri);
           for (const chatUri of stored.chats.keys()) {
             await this._agent.disposeChatSession(chatUri);
             this._chatToSession.delete(chatUri);
@@ -651,6 +702,7 @@ export class AhpWebSocketServer {
             } else {
               session.state.activeClients.push(ac);
             }
+            this._clientToolBridge.updateSessionClients(session.resource, session.state.activeClients);
           }
           this._broadcastAction(channel, action, origin);
           return;
@@ -662,6 +714,12 @@ export class AhpWebSocketServer {
             if (idx >= 0) {
               session.state.activeClients.splice(idx, 1);
             }
+            this._clientToolBridge.updateSessionClients(session.resource, session.state.activeClients);
+            this._cancelPendingClientTools(
+              (pending) => pending.sessionUri === session.resource && pending.clientId === cid,
+              'The VS Code client detached before completing the tool call.',
+              'disconnected',
+            );
           }
           this._broadcastAction(channel, action, origin);
           return;
@@ -771,6 +829,10 @@ export class AhpWebSocketServer {
         });
 
         // Dispatch prompt to Antigravity ACP agent
+        const mcpSpec = this._clientToolBridge.ensureSession(
+          ownerSession.resource,
+          ownerSession.state.activeClients,
+        );
         void this._agent.sendMessage({
           sessionUri: ownerSession.resource,
           chatUri: channel,
@@ -778,12 +840,18 @@ export class AhpWebSocketServer {
           message,
           workingDirectory: ownerSession.state.workingDirectories?.[0],
           config: ownerSession.state.config?.values,
+          mcpServers: mcpSpec ? [mcpSpec] : [],
         });
         return;
       }
 
       case ActionType.ChatTurnCancelled: {
         this._broadcastAction(channel, action, origin);
+        this._cancelPendingClientTools(
+          (pending) => pending.chatUri === channel,
+          'The turn was cancelled.',
+          'cancelled',
+        );
         this._agent.cancelTurn(channel);
         return;
       }
@@ -797,8 +865,47 @@ export class AhpWebSocketServer {
         this._applyChatActionToState(chat, action);
         this._broadcastAction(channel, action, origin);
 
-        if (toolCallId) {
+        const pendingClient = toolCallId ? this._pendingClientTools.get(toolCallId) : undefined;
+        if (pendingClient) {
+          this._syncClientToolInputNeeded(ownerSession, chat, pendingClient.turnId, toolCallId);
+          if (!approved) {
+            this._pendingClientTools.delete(toolCallId);
+            pendingClient.resolve({
+              success: false,
+              pastTenseMessage: 'Cancelled',
+              error: {
+                message: 'The user declined to run this tool.',
+                code: 'cancelled',
+              },
+            });
+          }
+        } else if (toolCallId) {
           this._agent.respondToPermission(toolCallId, approved, selectedOptionId);
+        }
+        return;
+      }
+
+      case ActionType.ChatToolCallContentChanged: {
+        this._applyChatActionToState(chat, action);
+        this._broadcastAction(channel, action, origin);
+        return;
+      }
+
+      case ActionType.ChatToolCallComplete: {
+        const toolCallId = typeof action.toolCallId === 'string' ? action.toolCallId : '';
+        this._applyChatActionToState(chat, action);
+        this._broadcastAction(channel, action, origin);
+
+        const pendingClient = toolCallId ? this._pendingClientTools.get(toolCallId) : undefined;
+        if (pendingClient) {
+          this._pendingClientTools.delete(toolCallId);
+          this._syncClientToolInputNeeded(ownerSession, chat, pendingClient.turnId, toolCallId);
+          const result: ToolCallResult = (action.result as ToolCallResult | undefined) ?? {
+            success: false,
+            pastTenseMessage: 'Tool call returned no result',
+            error: { message: 'Missing tool result from VS Code client.' },
+          };
+          pendingClient.resolve(result);
         }
         return;
       }
@@ -932,6 +1039,11 @@ export class AhpWebSocketServer {
     );
 
     if (terminalAction) {
+      this._cancelPendingClientTools(
+        (pending) => pending.chatUri === event.chatUri,
+        'The turn ended before the tool call completed.',
+        'cancelled',
+      );
       const nextStatus =
         terminalAction.type === ActionType.ChatError
           ? SessionStatus.Error
@@ -1041,7 +1153,7 @@ export class AhpWebSocketServer {
       id,
     });
 
-    if ((session.state.inputNeeded?.length ?? 0) === 0) {
+    if (!(session.state.inputNeeded ?? []).some((r) => r.kind !== 'toolClientExecution')) {
       const defaultChat = session.state.defaultChat
         ? session.chats.get(session.state.defaultChat)
         : undefined;
@@ -1089,7 +1201,7 @@ export class AhpWebSocketServer {
       id,
     });
 
-    if ((session.state.inputNeeded?.length ?? 0) === 0) {
+    if (!(session.state.inputNeeded ?? []).some((r) => r.kind !== 'toolClientExecution')) {
       const defaultChat = session.state.defaultChat
         ? session.chats.get(session.state.defaultChat)
         : undefined;
@@ -1099,6 +1211,225 @@ export class AhpWebSocketServer {
         this._syncChatSummaryInSession(session, defaultChat);
         this._touchSessionSummary(session, { status: session.state.status });
       }
+    }
+  }
+
+  private async _executeClientTool(
+    sessionUri: AhpUri,
+    entry: BridgedClientToolEntry,
+    args: Record<string, unknown>,
+  ): Promise<ToolCallResult> {
+    const session = this._sessions.get(sessionUri);
+    if (!session) {
+      return {
+        success: false,
+        pastTenseMessage: `Couldn't run ${entry.toolName}`,
+        error: { message: 'Session is no longer active.', code: 'sessionNotFound' },
+      };
+    }
+
+    const defaultChat = session.state.defaultChat
+      ? session.chats.get(session.state.defaultChat)
+      : undefined;
+    const chat =
+      (defaultChat?.activeTurn ? defaultChat : undefined) ??
+      [...session.chats.values()].find((c) => Boolean(c.activeTurn));
+    if (!chat || !chat.activeTurn) {
+      return {
+        success: false,
+        pastTenseMessage: `Couldn't run ${entry.toolName}`,
+        error: { message: 'No active turn is running for this session.', code: 'noActiveTurn' },
+      };
+    }
+
+    const ownerClient =
+      session.state.activeClients.find((c) => c.clientId === entry.clientId) ??
+      session.state.activeClients.find((c) => c.tools?.some((t) => t.name === entry.toolName));
+    if (!ownerClient) {
+      return {
+        success: false,
+        pastTenseMessage: `Couldn't run ${entry.toolName}`,
+        error: { message: 'No connected VS Code client provides this tool.', code: 'clientUnavailable' },
+      };
+    }
+
+    const turnId = chat.activeTurn.id;
+    const toolCallId = `client-tool-${crypto.randomUUID()}`;
+    const displayName =
+      typeof entry.definition.title === 'string' && entry.definition.title.trim().length > 0
+        ? entry.definition.title.trim()
+        : entry.toolName;
+    const toolInputJson = JSON.stringify(args ?? {});
+    const contributor: ToolCallContributor = {
+      kind: ToolCallContributorKind.Client,
+      clientId: ownerClient.clientId,
+    };
+
+    const autoApprove =
+      (chat.config?.values?.[ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY] ??
+        session.state.config?.values?.[ANTIGRAVITY_AUTO_APPROVE_CONFIG_KEY]) === 'autoApprove';
+
+    this._log(
+      `[AhpServer] Executing VS Code client tool "${entry.toolName}" (callId=${toolCallId}, clientId=${ownerClient.clientId}, autoApprove=${autoApprove})`,
+    );
+
+    const actions: StateAction[] = [
+      {
+        type: ActionType.ChatToolCallStart,
+        turnId,
+        toolCallId,
+        toolName: entry.toolName,
+        displayName,
+        contributor,
+      },
+      {
+        type: ActionType.ChatToolCallDelta,
+        turnId,
+        toolCallId,
+        content: toolInputJson,
+      },
+      {
+        type: ActionType.ChatToolCallReady,
+        turnId,
+        toolCallId,
+        contributor,
+        invocationMessage: `Running ${displayName}`,
+        toolInput: toolInputJson,
+        ...(autoApprove ? { confirmed: ToolCallConfirmationReason.Setting } : {}),
+      },
+    ];
+
+    for (const action of actions) {
+      this._applyChatActionToState(chat, action);
+      this._broadcastAction(chat.resource, action);
+    }
+
+    this._syncClientToolInputNeeded(session, chat, turnId, toolCallId);
+
+    return new Promise<ToolCallResult>((resolve) => {
+      this._pendingClientTools.set(toolCallId, {
+        toolCallId,
+        sessionUri,
+        chatUri: chat.resource,
+        turnId,
+        clientId: ownerClient.clientId,
+        resolve,
+      });
+    });
+  }
+
+  private _syncClientToolInputNeeded(
+    session: StoredSession,
+    chat: ChatState,
+    turnId: string,
+    toolCallId: string,
+  ): void {
+    const confirmationId = `toolConfirmation:${chat.resource}:${turnId}:${toolCallId}`;
+    const clientExecutionId = `toolClientExecution:${chat.resource}:${turnId}:${toolCallId}`;
+
+    const turn =
+      chat.activeTurn?.id === turnId
+        ? chat.activeTurn
+        : chat.turns.find((t) => t.id === turnId);
+    const part = turn?.responseParts.find(
+      (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === toolCallId,
+    );
+    const toolCall = part && part.kind === ResponsePartKind.ToolCall ? part.toolCall : undefined;
+
+    if (toolCall && toolCall.status === ToolCallStatus.PendingConfirmation) {
+      this._setSessionInputNeeded(session, {
+        id: confirmationId,
+        kind: 'toolConfirmation',
+        chat: chat.resource,
+        turnId,
+        toolCall: structuredClone(toolCall),
+      });
+    } else {
+      this._removeSessionInputNeeded(session, confirmationId);
+    }
+
+    if (
+      toolCall &&
+      toolCall.status === ToolCallStatus.Running &&
+      toolCall.contributor?.kind === ToolCallContributorKind.Client
+    ) {
+      this._setSessionInputNeeded(session, {
+        id: clientExecutionId,
+        kind: 'toolClientExecution',
+        chat: chat.resource,
+        turnId,
+        clientId: toolCall.contributor.clientId,
+        toolCall: structuredClone(toolCall),
+      });
+    } else {
+      this._removeSessionInputNeeded(session, clientExecutionId);
+    }
+
+    if (chat.activeTurn) {
+      const hasBlockingInput = (session.state.inputNeeded ?? []).some(
+        (r) => r.kind !== 'toolClientExecution',
+      );
+      const nextActivity = hasBlockingInput ? SessionStatus.InputNeeded : SessionStatus.InProgress;
+      if ((chat.status & ACTIVITY_MASK) !== nextActivity) {
+        chat.status = replaceActivity(chat.status, nextActivity);
+        session.state.status = replaceActivity(session.state.status, nextActivity);
+        this._syncChatSummaryInSession(session, chat);
+        this._touchSessionSummary(session, { status: session.state.status });
+      }
+    }
+  }
+
+  private _setSessionInputNeeded(session: StoredSession, request: SessionInputRequest): void {
+    const list = session.state.inputNeeded ?? [];
+    const existing = list.find((r) => r.id === request.id);
+    if (existing && JSON.stringify(existing) === JSON.stringify(request)) {
+      return;
+    }
+    session.state.inputNeeded = [...list.filter((r) => r.id !== request.id), request];
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededSet,
+      request,
+    });
+  }
+
+  private _removeSessionInputNeeded(session: StoredSession, id: string): void {
+    const list = session.state.inputNeeded ?? [];
+    if (!list.some((r) => r.id === id)) {
+      return;
+    }
+    session.state.inputNeeded = list.filter((r) => r.id !== id);
+    this._broadcastAction(session.resource, {
+      type: ActionType.SessionInputNeededRemoved,
+      id,
+    });
+  }
+
+  private _cancelPendingClientTools(
+    predicate: (pending: PendingClientToolExecution) => boolean,
+    reasonMessage: string,
+    code: string,
+  ): void {
+    for (const [toolCallId, pending] of [...this._pendingClientTools.entries()]) {
+      if (!predicate(pending)) {
+        continue;
+      }
+      this._pendingClientTools.delete(toolCallId);
+      const session = this._sessions.get(pending.sessionUri);
+      if (session) {
+        this._removeSessionInputNeeded(
+          session,
+          `toolConfirmation:${pending.chatUri}:${pending.turnId}:${toolCallId}`,
+        );
+        this._removeSessionInputNeeded(
+          session,
+          `toolClientExecution:${pending.chatUri}:${pending.turnId}:${toolCallId}`,
+        );
+      }
+      pending.resolve({
+        success: false,
+        pastTenseMessage: reasonMessage,
+        error: { message: reasonMessage, code },
+      });
     }
   }
 
@@ -1149,9 +1480,30 @@ export class AhpWebSocketServer {
           toolName: action.toolName as string,
           displayName: action.displayName as string,
           ...(typeof action.intention === 'string' ? { intention: action.intention } : {}),
+          ...(action.contributor && typeof action.contributor === 'object'
+            ? { contributor: action.contributor as ToolCallContributor }
+            : {}),
           status: ToolCallStatus.Streaming,
         };
         active.responseParts.push({ kind: ResponsePartKind.ToolCall, toolCall });
+        break;
+      }
+
+      case ActionType.ChatToolCallDelta: {
+        const part = active.responseParts.find(
+          (p) => p.kind === ResponsePartKind.ToolCall && p.toolCall.toolCallId === action.toolCallId,
+        );
+        if (part && part.kind === ResponsePartKind.ToolCall && part.toolCall.status === ToolCallStatus.Streaming) {
+          part.toolCall = {
+            ...part.toolCall,
+            ...(typeof action.content === 'string'
+              ? { partialInput: (part.toolCall.partialInput ?? '') + action.content }
+              : {}),
+            ...(action.invocationMessage !== undefined
+              ? { invocationMessage: action.invocationMessage as string }
+              : {}),
+          };
+        }
         break;
       }
 
@@ -1163,6 +1515,11 @@ export class AhpWebSocketServer {
           const confirmed = action.confirmed as ToolCallConfirmationReason | undefined;
           part.toolCall = {
             ...part.toolCall,
+            ...(part.toolCall.contributor
+              ? {}
+              : action.contributor && typeof action.contributor === 'object'
+                ? { contributor: action.contributor as ToolCallContributor }
+                : {}),
             status: confirmed ? ToolCallStatus.Running : ToolCallStatus.PendingConfirmation,
             invocationMessage: action.invocationMessage as string,
             ...(action.intention !== undefined ? { intention: action.intention as string } : {}),
