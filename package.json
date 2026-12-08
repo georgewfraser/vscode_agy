@@ -16,13 +16,13 @@
     "AI"
   ],
   "activationEvents": [
-    "onChatSession:antigravity",
-    "onChatParticipant:antigravity"
+    "onChatSession:antigravity"
   ],
   "enabledApiProposals": [
     "chatSessionsProvider",
     "chatProvider",
-    "chatParticipantAdditions"
+    "chatParticipantAdditions",
+    "chatParticipantPrivate"
   ],
   "main": "./out/extension.js",
   "files": [
@@ -35,14 +35,6 @@
         "displayName": "Antigravity"
       }
     ],
-    "chatParticipants": [
-      {
-        "id": "antigravity",
-        "name": "antigravity",
-        "fullName": "GitHub Copilot",
-        "description": "Google Antigravity coding agent powered by agy acp"
-      }
-    ],
     "chatSessions": [
       {
         "type": "antigravity",
@@ -50,7 +42,7 @@
         "displayName": "Antigravity",
         "description": "Google Antigravity coding agent powered by agy acp",
         "icon": "$(sparkle)",
-        "canDelegate": false,
+        "canDelegate": true,
         "requiresCustomModels": true,
         "capabilities": {
           "supportsFileAttachments": true,
@@ -59,12 +51,6 @@
       }
     ],
     "commands": [
-      {
-        "command": "antigravity-agent.newSession",
-        "title": "New Antigravity Session",
-        "category": "Chat",
-        "icon": "$(plus)"
-      },
       {
         "command": "antigravity-agent.showLogs",
         "title": "Show Logs",
@@ -76,20 +62,6 @@
         "category": "Antigravity Agent"
       }
     ],
-    "menus": {
-      "chatSessions/newSession": [
-        {
-          "command": "antigravity-agent.newSession",
-          "when": "chatSessionType == 'antigravity'"
-        }
-      ],
-      "chat/newSession": [
-        {
-          "command": "antigravity-agent.newSession",
-          "group": "3_new_special"
-        }
-      ]
-    },
     "configuration": {
       "title": "Antigravity Agent",
       "properties": {

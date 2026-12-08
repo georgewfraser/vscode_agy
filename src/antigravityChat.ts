@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -19,6 +20,13 @@ import {
   type AcpSessionNewResult,
   type AcpSessionUpdateParams,
 } from './acpClient';
+import {
+  VSCODE_MCP_TOOL_PREFIX,
+  VsCodeBrowserBridge,
+  getSharedBrowserPagesPromptContext,
+  isBridgedVsCodeToolName,
+  type AcpMcpServerSpec,
+} from './vscodeBrowserBridge';
 
 const execFileAsync = promisify(execFile);
 
@@ -154,6 +162,54 @@ export function resolveAcpModeIdForTurn(
   return !hasModes || ids.has('default') ? 'default' : (availableModes[0]?.id ?? 'default');
 }
 
+export class TurnYieldController {
+  private readonly _inFlightTools = new Set<string>();
+  private _cancelSent = false;
+
+  constructor(
+    private readonly _isYieldRequested: () => boolean,
+    private readonly _onCancel: () => void,
+  ) {}
+
+  get cancelSent(): boolean {
+    return this._cancelSent;
+  }
+
+  get hasInFlightTools(): boolean {
+    return this._inFlightTools.size > 0;
+  }
+
+  isYieldRequested(): boolean {
+    return this._isYieldRequested();
+  }
+
+  onToolCallStatus(toolCallId: string, status: string): void {
+    const done = status === 'completed' || status === 'failed' || status === 'cancelled';
+    if (done) {
+      this._inFlightTools.delete(toolCallId);
+      this.check();
+    } else {
+      this._inFlightTools.add(toolCallId);
+    }
+  }
+
+  check(): boolean {
+    if (this._cancelSent) {
+      return true;
+    }
+    if (this._inFlightTools.size === 0 && this._isYieldRequested()) {
+      this._cancelSent = true;
+      this._onCancel();
+      return true;
+    }
+    return false;
+  }
+
+  resetForRound(): void {
+    this._inFlightTools.clear();
+  }
+}
+
 interface ParsedQuestion {
   readonly question: string;
   readonly options: readonly string[];
@@ -164,18 +220,21 @@ interface ActiveTurnContext {
   readonly stream: vscode.ChatResponseStream;
   readonly token: vscode.CancellationToken;
   readonly autoApprove: boolean;
+  readonly yieldController: TurnYieldController;
   readonly onTitle?: (title: string) => void;
   thoughtId: string | undefined;
   thoughtCounter: number;
   accumulatedText: string;
   pendingQuestions?: { readonly toolCallId: string; readonly questions: readonly ParsedQuestion[] };
   readonly handledQuestionIds: Set<string>;
+  readonly suppressedToolCallIds: Set<string>;
   suppressPostQuestionMarkdown: boolean;
   readonly toolTitles: Map<string, string>;
 }
 
 interface TrackedSession {
   readonly acpSessionId: string;
+  readonly bridgeSessionKey: string;
   readonly cwd: string;
   currentModelId?: string;
   currentModeId?: string;
@@ -196,7 +255,10 @@ function extractText(update: Record<string, unknown>): string {
 }
 
 function formatToolName(rawName: string | undefined, kind: string | undefined): string {
-  const name = rawName ?? kind ?? 'Tool';
+  const normalized = rawName?.startsWith(VSCODE_MCP_TOOL_PREFIX)
+    ? rawName.slice(VSCODE_MCP_TOOL_PREFIX.length)
+    : rawName;
+  const name = normalized ?? kind ?? 'Tool';
   switch (name) {
     case 'read_file':
       return 'Read File';
@@ -511,13 +573,17 @@ export class AntigravityChatBackend implements vscode.Disposable {
   private readonly _sessions = new Map<string, TrackedSession>();
   private readonly _replayCollectors = new Map<string, Array<Record<string, unknown> & { readonly sessionUpdate: string }>>();
   private readonly _onDidChangeModels = new vscode.EventEmitter<void>();
+  private readonly _bridge: VsCodeBrowserBridge;
+  private _bridgeStartPromise: Promise<void> | undefined;
   readonly onDidChangeModels = this._onDidChangeModels.event;
 
   constructor(
     private _config: AntigravityConfig,
     private readonly _log: (line: string) => void = () => {},
     private readonly _getDefaultCwd: () => string = () => os.homedir(),
-  ) {}
+  ) {
+    this._bridge = new VsCodeBrowserBridge(this._log);
+  }
 
   get cliExecutable(): string {
     return resolveAgyExecutable(this._config.cliExecutable);
@@ -582,21 +648,41 @@ export class AntigravityChatBackend implements vscode.Disposable {
     }
   }
 
+  private async _prepareMcpServers(bridgeSessionKey: string): Promise<AcpMcpServerSpec[]> {
+    try {
+      if (!this._bridgeStartPromise) {
+        this._bridgeStartPromise = this._bridge.start().catch((err) => {
+          this._bridgeStartPromise = undefined;
+          throw err;
+        });
+      }
+      await this._bridgeStartPromise;
+      const spec = this._bridge.createMcpServerSpec(bridgeSessionKey);
+      return spec ? [spec] : [];
+    } catch (err) {
+      this._log(`[Antigravity] Failed to start VS Code browser MCP bridge: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  }
+
   async createSession(cwd?: string): Promise<string> {
     const client = await this._ensureClient();
     const resolvedCwd = cwd ?? this._getDefaultCwd();
+    const bridgeSessionKey = crypto.randomUUID();
+    const mcpServers = await this._prepareMcpServers(bridgeSessionKey);
     const res = await client.request<AcpSessionNewResult>('session/new', {
       cwd: resolvedCwd,
-      mcpServers: [],
+      mcpServers,
     });
     this._ingestCatalog(res);
     this._sessions.set(res.sessionId, {
       acpSessionId: res.sessionId,
+      bridgeSessionKey,
       cwd: resolvedCwd,
       currentModelId: res.models?.currentModelId ?? this._defaultModelId,
       currentModeId: res.modes?.currentModeId,
     });
-    this._log(`[Antigravity] Created session ${res.sessionId} (cwd=${resolvedCwd})`);
+    this._log(`[Antigravity] Created session ${res.sessionId} (cwd=${resolvedCwd}, mcpServers=${mcpServers.length})`);
     return res.sessionId;
   }
 
@@ -610,6 +696,8 @@ export class AntigravityChatBackend implements vscode.Disposable {
     }
     const client = await this._ensureClient();
     const resolvedCwd = cwd ?? this._getDefaultCwd();
+    const bridgeSessionKey = crypto.randomUUID();
+    const mcpServers = await this._prepareMcpServers(bridgeSessionKey);
     const updates: Array<Record<string, unknown> & { readonly sessionUpdate: string }> = [];
 
     let res: AcpSessionNewResult | undefined;
@@ -618,14 +706,14 @@ export class AntigravityChatBackend implements vscode.Disposable {
       res = await client.request<AcpSessionNewResult>('session/load', {
         sessionId,
         cwd: resolvedCwd,
-        mcpServers: [],
+        mcpServers,
       });
     } catch {
       try {
         res = await client.request<AcpSessionNewResult>('session/resume', {
           sessionId,
           cwd: resolvedCwd,
-          mcpServers: [],
+          mcpServers,
         });
       } catch (err) {
         this._log(`[Antigravity] Could not load/resume session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -640,6 +728,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
     }
     this._sessions.set(sessionId, {
       acpSessionId: sessionId,
+      bridgeSessionKey,
       cwd: resolvedCwd,
       currentModelId: res?.models?.currentModelId ?? this._defaultModelId,
       currentModeId: res?.modes?.currentModeId,
@@ -655,15 +744,18 @@ export class AntigravityChatBackend implements vscode.Disposable {
     permissions: AntigravityPermissionPreset;
     stream: vscode.ChatResponseStream;
     token: vscode.CancellationToken;
+    isYieldRequested?: () => boolean;
     onTitle?: (title: string) => void;
   }): Promise<string> {
     const client = await this._ensureClient();
     let session = this._sessions.get(options.sessionId);
     if (!session) {
       const cwd = this._getDefaultCwd();
+      const bridgeSessionKey = crypto.randomUUID();
+      const mcpServers = await this._prepareMcpServers(bridgeSessionKey);
       try {
-        await client.request('session/resume', { sessionId: options.sessionId, cwd, mcpServers: [] });
-        session = { acpSessionId: options.sessionId, cwd };
+        await client.request('session/resume', { sessionId: options.sessionId, cwd, mcpServers });
+        session = { acpSessionId: options.sessionId, bridgeSessionKey, cwd };
       } catch {
         const freshId = await this.createSession(cwd);
         session = this._sessions.get(freshId)!;
@@ -689,39 +781,78 @@ export class AntigravityChatBackend implements vscode.Disposable {
       await this._applyModel(client, session, resolvedModel);
     }
 
+    const sendCancel = () => {
+      if (this._client && !this._client.isDisposed) {
+        this._client.notify('session/cancel', { sessionId: session.acpSessionId });
+      }
+    };
+    const yieldController = new TurnYieldController(
+      options.isYieldRequested ?? (() => false),
+      () => {
+        this._log(`[Antigravity] Yielding turn for steering message (session=${session.acpSessionId})`);
+        sendCancel();
+      },
+    );
+
+    const autoApprove = options.permissions === 'turbo' || Boolean(this._config.dangerouslySkipPermissions);
     const turnCtx: ActiveTurnContext = {
       stream: options.stream,
       token: options.token,
-      autoApprove: options.permissions === 'turbo' || Boolean(this._config.dangerouslySkipPermissions),
+      autoApprove,
+      yieldController,
       onTitle: options.onTitle,
       thoughtId: undefined,
       thoughtCounter: 0,
       accumulatedText: '',
       handledQuestionIds: new Set(),
+      suppressedToolCallIds: new Set(),
       suppressPostQuestionMarkdown: false,
       toolTitles: new Map(),
     };
     session.activeTurn = turnCtx;
-
-    const cancelSub = options.token.onCancellationRequested(() => {
-      if (this._client && !this._client.isDisposed) {
-        this._client.notify('session/cancel', { sessionId: session.acpSessionId });
-      }
+    this._bridge.setActiveContext(session.bridgeSessionKey, {
+      toolInvocationToken: options.request.toolInvocationToken,
+      chatRequestId: options.request.id,
+      token: options.token,
+      autoApprove,
     });
 
+    const cancelSub = options.token.onCancellationRequested(() => {
+      sendCancel();
+    });
+    const yieldPollTimer = options.isYieldRequested
+      ? setInterval(() => {
+        yieldController.check();
+      }, 100)
+      : undefined;
+
     try {
-      let promptBlocks = await buildPromptBlocks(options.request);
+      let promptBlocks = await buildPromptBlocks(options.request, options.token);
       for (let round = 0; round < 8; round++) {
         turnCtx.thoughtId = undefined;
         turnCtx.pendingQuestions = undefined;
         turnCtx.suppressPostQuestionMarkdown = false;
+        yieldController.resetForRound();
 
-        const result = await client.request<AcpPromptResult>('session/prompt', {
-          sessionId: session.acpSessionId,
-          prompt: promptBlocks,
-        });
+        let result: AcpPromptResult | undefined;
+        try {
+          result = await client.request<AcpPromptResult>('session/prompt', {
+            sessionId: session.acpSessionId,
+            prompt: promptBlocks,
+          });
+        } catch (err) {
+          if (yieldController.cancelSent || options.token.isCancellationRequested) {
+            break;
+          }
+          throw err;
+        }
 
-        if (result?.stopReason === 'cancelled' || options.token.isCancellationRequested) {
+        if (
+          result?.stopReason === 'cancelled' ||
+          options.token.isCancellationRequested ||
+          yieldController.cancelSent ||
+          yieldController.isYieldRequested()
+        ) {
           break;
         }
 
@@ -730,7 +861,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
           turnCtx.handledQuestionIds.add(captured.toolCallId);
           turnCtx.pendingQuestions = undefined;
           const answerText = await askQuestionsInCarousel(options.stream, captured.questions);
-          if (!answerText || options.token.isCancellationRequested) {
+          if (!answerText || options.token.isCancellationRequested || yieldController.isYieldRequested()) {
             break;
           }
           promptBlocks = [{ type: 'text', text: answerText }];
@@ -740,6 +871,10 @@ export class AntigravityChatBackend implements vscode.Disposable {
       }
       return turnCtx.accumulatedText;
     } finally {
+      this._bridge.setActiveContext(session.bridgeSessionKey, undefined);
+      if (yieldPollTimer) {
+        clearInterval(yieldPollTimer);
+      }
       cancelSub.dispose();
       if (session.activeTurn === turnCtx) {
         session.activeTurn = undefined;
@@ -759,6 +894,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
   dispose(): void {
     this._disposed = true;
     this.restart();
+    this._bridge.dispose();
     this._onDidChangeModels.dispose();
   }
 
@@ -955,23 +1091,27 @@ export class AntigravityChatBackend implements vscode.Disposable {
           turn.thoughtId = `thought-${turn.thoughtCounter}`;
         }
         turn.stream.thinkingProgress({ text, id: turn.thoughtId });
+        turn.yieldController.check();
         return;
       }
 
       case 'agent_message_chunk': {
         const text = extractText(update);
         if (!text || turn.suppressPostQuestionMarkdown) {
+          turn.yieldController.check();
           return;
         }
         turn.thoughtId = undefined;
         turn.accumulatedText += text;
         turn.stream.markdown(text);
+        turn.yieldController.check();
         return;
       }
 
       case 'plan': {
         const plan = formatPlanUpdate(update);
         if (!plan) {
+          turn.yieldController.check();
           return;
         }
         turn.thoughtId = undefined;
@@ -985,6 +1125,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
           output: [vscode.LanguageModelDataPart.text(plan.checklist)],
         };
         turn.stream.push(part);
+        turn.yieldController.check();
         return;
       }
 
@@ -996,7 +1137,18 @@ export class AntigravityChatBackend implements vscode.Disposable {
           return;
         }
         const rawName = typeof update.name === 'string' ? update.name : undefined;
+        const rawTitle = typeof update.title === 'string' ? update.title : undefined;
         const status = typeof update.status === 'string' ? update.status : 'in_progress';
+
+        // Bridged VS Code Integrated Browser tools (`mcp_vscode_*`) are already rendered
+        // natively by VS Code via `vscode.lm.invokeTool(..., { toolInvocationToken })`,
+        // including clickable page links and the "Share Browser Tab" carousel. Still track
+        // them in `yieldController` so steering waits for the tool call to finish.
+        if (isBridgedVsCodeToolName(rawName, rawTitle) || turn.suppressedToolCallIds.has(toolCallId)) {
+          turn.suppressedToolCallIds.add(toolCallId);
+          turn.yieldController.onToolCallStatus(toolCallId, status);
+          return;
+        }
 
         if (rawName === 'ask_question') {
           if (status !== 'completed' && status !== 'failed' && status !== 'cancelled' && !turn.handledQuestionIds.has(toolCallId)) {
@@ -1006,6 +1158,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
               turn.suppressPostQuestionMarkdown = true;
             }
           }
+          turn.yieldController.check();
           return;
         }
 
@@ -1025,6 +1178,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
             };
             turn.stream.push(part);
           }
+          turn.yieldController.onToolCallStatus(toolCallId, status);
           return;
         }
 
@@ -1053,6 +1207,7 @@ export class AntigravityChatBackend implements vscode.Disposable {
           };
         }
         turn.stream.push(part);
+        turn.yieldController.onToolCallStatus(toolCallId, status);
       }
     }
   }
@@ -1070,7 +1225,21 @@ export class AntigravityChatBackend implements vscode.Disposable {
       options.find((o) => o.kind.startsWith('allow')) ??
       options[0];
 
-    if (!turn || turn.autoApprove) {
+    if (turn && (turn.yieldController.cancelSent || turn.yieldController.isYieldRequested())) {
+      if (params.toolCall?.toolCallId) {
+        turn.yieldController.onToolCallStatus(params.toolCall.toolCallId, 'cancelled');
+      } else {
+        turn.yieldController.check();
+      }
+      return { result: { outcome: { outcome: 'cancelled' } } };
+    }
+
+    // Auto-approve bridged VS Code Integrated Browser MCP tools on the ACP side:
+    // VS Code itself handles native tool confirmation (and "Share Browser Tab" prompts)
+    // inside `vscode.lm.invokeTool(...)`, avoiding double-prompting.
+    const isBridgedVsCodeTool = isBridgedVsCodeToolName(params.toolCall.name, params.toolCall.title);
+
+    if (!turn || turn.autoApprove || isBridgedVsCodeTool) {
       const allow = pickAllow();
       return { result: { outcome: allow ? { outcome: 'selected', optionId: allow.optionId } : { outcome: 'cancelled' } } };
     }
@@ -1102,9 +1271,17 @@ export class AntigravityChatBackend implements vscode.Disposable {
   }
 }
 
-async function buildPromptBlocks(request: vscode.ChatRequest): Promise<AcpPromptContentBlock[]> {
+async function buildPromptBlocks(
+  request: vscode.ChatRequest,
+  token: vscode.CancellationToken,
+): Promise<AcpPromptContentBlock[]> {
   const blocks: AcpPromptContentBlock[] = [];
   const contextLines: string[] = [];
+
+  const browserContext = await getSharedBrowserPagesPromptContext(token);
+  if (browserContext) {
+    contextLines.push(browserContext);
+  }
 
   for (const ref of request.references ?? []) {
     const val = ref.value;

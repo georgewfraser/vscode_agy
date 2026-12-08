@@ -1,9 +1,12 @@
 import * as assert from 'node:assert';
+import { spawn } from 'node:child_process';
+import * as http from 'node:http';
 import { PassThrough } from 'node:stream';
 import * as vscode from 'vscode';
 import { AntigravityAcpClient, type AcpTransport } from '../acpClient';
 import {
   CHAT_SESSION_TYPE,
+  TurnYieldController,
   buildLanguageModelCatalog,
   resolveAcpModeIdForTurn,
   resolveConcreteModelId,
@@ -11,6 +14,14 @@ import {
   resolveDefaultPermissionPreset,
 } from '../antigravityChat';
 import type { AntigravityExtensionApi } from '../extension';
+import {
+  VsCodeBrowserBridge,
+  getSharedBrowserPagesPromptContext,
+  isBridgedVsCodeToolName,
+  languageModelToolResultToMcpResult,
+  listIntegratedBrowserMcpTools,
+  sanitizeSchemaNode,
+} from '../vscodeBrowserBridge';
 
 function createMockTransport(): {
   transport: AcpTransport;
@@ -142,6 +153,47 @@ suite('Antigravity Chat Extension', () => {
     assert.strictEqual(resolveAcpModeIdForTurn('plan', 'turbo', allModes), 'plan');
   });
 
+  test('TurnYieldController waits for in-flight tool calls before cancelling for steering', () => {
+    // 1. Immediate cancel when idle (no in-flight tool calls)
+    let yieldRequested = false;
+    let cancels = 0;
+    const idleCtrl = new TurnYieldController(() => yieldRequested, () => { cancels += 1; });
+    assert.strictEqual(idleCtrl.check(), false);
+    yieldRequested = true;
+    assert.strictEqual(idleCtrl.check(), true);
+    assert.strictEqual(cancels, 1);
+    // Idempotent once cancelled
+    assert.strictEqual(idleCtrl.check(), true);
+    assert.strictEqual(cancels, 1);
+
+    // 2. Waits until all parallel in-flight tool calls finish, then cancels immediately
+    let toolYield = false;
+    let toolCancels = 0;
+    const toolCtrl = new TurnYieldController(() => toolYield, () => { toolCancels += 1; });
+    toolCtrl.onToolCallStatus('t1', 'in_progress');
+    toolCtrl.onToolCallStatus('t2', 'pending');
+    toolYield = true;
+    assert.strictEqual(toolCtrl.check(), false);
+    assert.strictEqual(toolCancels, 0);
+
+    toolCtrl.onToolCallStatus('t1', 'completed');
+    assert.strictEqual(toolCancels, 0, 'Should still wait for t2');
+    toolCtrl.onToolCallStatus('t2', 'failed');
+    assert.strictEqual(toolCancels, 1, 'Should cancel immediately once last tool finishes');
+    assert.strictEqual(toolCtrl.cancelSent, true);
+
+    // 3. Does not cancel if steering was retracted before tool finished
+    let retractedYield = true;
+    let retractedCancels = 0;
+    const retractedCtrl = new TurnYieldController(() => retractedYield, () => { retractedCancels += 1; });
+    retractedCtrl.onToolCallStatus('t3', 'in_progress');
+    assert.strictEqual(retractedCtrl.check(), false);
+    retractedYield = false;
+    retractedCtrl.onToolCallStatus('t3', 'completed');
+    assert.strictEqual(retractedCancels, 0);
+    assert.strictEqual(retractedCtrl.cancelSent, false);
+  });
+
   test('activates in VS Code Insiders and registers Antigravity chat session & commands', async function () {
     this.timeout(30000);
 
@@ -185,7 +237,7 @@ suite('Antigravity Chat Extension', () => {
     }
   });
 
-  test('drives a real VS Code Editor Chat session end-to-end via antigravity-agent.newSession', async function () {
+  test('drives a real VS Code Editor Chat session end-to-end via openNewSessionEditor.antigravity', async function () {
     this.timeout(45000);
 
     const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
@@ -221,7 +273,7 @@ suite('Antigravity Chat Extension', () => {
 
     // Open a real Antigravity session in VS Code Editor Chat (same command as Command Palette),
     // then submit a prompt through the active Chat widget so VS Code uses its selected Antigravity model.
-    await vscode.commands.executeCommand('antigravity-agent.newSession');
+    await vscode.commands.executeCommand('workbench.action.chat.openNewSessionEditor.antigravity');
     await new Promise((r) => setTimeout(r, 800));
     await vscode.commands.executeCommand('workbench.action.chat.submit', {
       inputValue: 'Reply with only the single word: PONG',
@@ -237,7 +289,7 @@ suite('Antigravity Chat Extension', () => {
         createdItem = item;
       }
     });
-    assert.ok(createdItem, 'Expected antigravity-agent.newSession to keep the new ChatSessionItem in controller.items');
+    assert.ok(createdItem, 'Expected openNewSessionEditor.antigravity to keep the new ChatSessionItem in controller.items');
     assert.strictEqual(createdItem.status, vscode.ChatSessionStatus.Completed);
   });
 
@@ -287,5 +339,186 @@ suite('Antigravity Chat Extension', () => {
 
     const fullText = markdownChunks.join('').trim();
     assert.ok(/pong/i.test(fullText), `Expected PONG response from agy acp, got: ${JSON.stringify(fullText)}`);
+  });
+
+  test('VsCodeBrowserBridge and mcpBridge.js serve tools/list and tools/call over MCP stdio', async function () {
+    this.timeout(15000);
+
+    // Schema sanitization + result conversion checks
+    const sanitized = sanitizeSchemaNode(
+      {
+        anyOf: [{ type: 'null' }, { type: 'string' }],
+        description: 'Optional URL',
+      },
+      false,
+    );
+    assert.deepStrictEqual(sanitized, { type: 'string', description: 'Optional URL' });
+    assert.strictEqual(isBridgedVsCodeToolName('mcp_vscode_open_browser_page'), true);
+    assert.strictEqual(isBridgedVsCodeToolName('read_file'), false);
+
+    const imgBytes = new Uint8Array([1, 2, 3, 4]);
+    const mcpResult = languageModelToolResultToMcpResult(
+      new vscode.LanguageModelToolResult([
+        new vscode.LanguageModelTextPart('hello'),
+        vscode.LanguageModelDataPart.image(imgBytes, 'image/png'),
+      ]),
+    );
+    assert.deepStrictEqual(mcpResult, {
+      content: [
+        { type: 'text', text: 'hello' },
+        { type: 'image', data: Buffer.from(imgBytes).toString('base64'), mimeType: 'image/png' },
+      ],
+    });
+
+    const receivedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const bridge = new VsCodeBrowserBridge(
+      () => {},
+      () => [
+        {
+          name: 'open_browser_page',
+          description: 'Open page in VS Code Integrated Browser',
+          inputSchema: { type: 'object', properties: { url: { type: 'string' } } },
+        },
+      ],
+      async (name, args) => {
+        receivedCalls.push({ name, args });
+        return { content: [{ type: 'text', text: `Opened ${String(args.url ?? '')}` }] };
+      },
+    );
+
+    await bridge.start();
+    const spec = bridge.createMcpServerSpec('test-session-key');
+    assert.ok(spec, 'Should create MCP server spec after start()');
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const entry of spec.env) {
+      env[entry.name] = entry.value;
+    }
+
+    const child = spawn(spec.command, spec.args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    try {
+      const responses = new Map<number, Record<string, unknown>>();
+      const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+      let buf = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        buf += chunk;
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) {
+            continue;
+          }
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (typeof msg.id === 'number') {
+            const waiter = waiters.get(msg.id);
+            if (waiter) {
+              waiters.delete(msg.id);
+              waiter(msg);
+            } else {
+              responses.set(msg.id, msg);
+            }
+          }
+        }
+      });
+
+      const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for MCP ${method}`)), 5000);
+          waiters.set(id, (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+
+      const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
+      assert.ok((init.result as Record<string, unknown>)?.capabilities);
+
+      const listed = await rpc(2, 'tools/list', {});
+      const tools = ((listed.result as Record<string, unknown>)?.tools ?? []) as Array<{ name: string }>;
+      assert.deepStrictEqual(tools.map((t) => t.name), ['open_browser_page']);
+
+      const called = await rpc(3, 'tools/call', { name: 'open_browser_page', arguments: { url: 'http://127.0.0.1:9999/' } });
+      assert.deepStrictEqual(receivedCalls, [{ name: 'open_browser_page', args: { url: 'http://127.0.0.1:9999/' } }]);
+      const content = ((called.result as Record<string, unknown>)?.content ?? []) as Array<{ type: string; text: string }>;
+      assert.strictEqual(content[0]?.text, 'Opened http://127.0.0.1:9999/');
+    } finally {
+      child.kill();
+      bridge.dispose();
+    }
+  });
+
+  test('opens a page in VS Code Integrated Browser from agy acp and exposes shared page context', async function () {
+    this.timeout(60000);
+
+    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
+    assert.ok(ext);
+    const api = await ext.activate();
+
+    // Verify VS Code Insiders exposes the Integrated Browser tools via vscode.lm.tools
+    const browserTools = listIntegratedBrowserMcpTools();
+    const toolNames = new Set(browserTools.map((t) => t.name));
+    assert.ok(toolNames.has('open_browser_page'), `Expected open_browser_page in vscode.lm.tools (found: ${[...toolNames].join(', ')})`);
+    assert.ok(toolNames.has('list_browser_pages'), `Expected list_browser_pages in vscode.lm.tools (found: ${[...toolNames].join(', ')})`);
+
+    // Serve a deterministic local test page
+    const testServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>Antigravity Browser Test</title></head><body><h1>INTEGRATED_BROWSER_OK_42</h1></body></html>');
+    });
+    await new Promise<void>((resolve) => testServer.listen(0, '127.0.0.1', resolve));
+    const addr = testServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const testUrl = `http://127.0.0.1:${port}/`;
+
+    const cts = new vscode.CancellationTokenSource();
+    try {
+      const sessionId = await api.backend.createSession();
+      const markdownChunks: string[] = [];
+      const fakeStream = {
+        markdown: (value: string | vscode.MarkdownString) => {
+          markdownChunks.push(typeof value === 'string' ? value : value.value);
+        },
+        thinkingProgress: () => {},
+        push: () => {},
+        progress: () => {},
+        questionCarousel: async () => undefined,
+      } as unknown as vscode.ChatResponseStream;
+
+      const fakeRequest = {
+        prompt: `Use the mcp_vscode_open_browser_page tool to open ${testUrl} in VS Code's built-in Integrated Browser, then reply with ONLY the heading text from the page.`,
+        command: undefined,
+        references: [],
+        toolReferences: [],
+        model: { id: api.backend.models[0]?.id ?? 'antigravity-default' },
+        modelConfiguration: undefined,
+      } as unknown as vscode.ChatRequest;
+
+      await api.backend.sendTurn({
+        sessionId,
+        request: fakeRequest,
+        mode: 'interactive',
+        permissions: 'turbo',
+        stream: fakeStream,
+        token: cts.token,
+      });
+
+      const fullText = markdownChunks.join('').trim();
+      assert.ok(
+        /INTEGRATED_BROWSER_OK_42/.test(fullText),
+        `Expected agy to read heading from VS Code Integrated Browser, got: ${JSON.stringify(fullText)}`,
+      );
+
+      // Verify Share with Agent / list_browser_pages context now includes the shared page
+      const sharedContext = await getSharedBrowserPagesPromptContext(cts.token);
+      assert.ok(
+        sharedContext && sharedContext.includes('Antigravity Browser Test'),
+        `Expected shared browser page context to include opened page, got: ${JSON.stringify(sharedContext)}`,
+      );
+    } finally {
+      cts.dispose();
+      testServer.close();
+    }
   });
 });

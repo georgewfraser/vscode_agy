@@ -169,6 +169,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
         permissions,
         stream,
         token,
+        isYieldRequested: () => Boolean(chatContext.yieldRequested),
         onTitle: (title) => {
           if (trackedItem) {
             trackedItem.label = title;
@@ -301,9 +302,6 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
         backend.updateConfig(readConfig());
       }
     }),
-    vscode.commands.registerCommand('antigravity-agent.newSession', () =>
-      vscode.commands.executeCommand(`workbench.action.chat.openNewChatSessionInPlace.${CHAT_SESSION_TYPE}`, 'editor'),
-    ),
     vscode.commands.registerCommand('antigravity-agent.showLogs', () => output.show(true)),
     vscode.commands.registerCommand('antigravity-agent.restart', () => {
       liveItems.clear();
