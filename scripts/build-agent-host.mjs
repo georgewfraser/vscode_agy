@@ -195,7 +195,28 @@ export default { CopilotClient, RuntimeConnection, CopilotRequestHandler, create
 const SPDLOG_SHIM = `
 function makeLogger() {
   return {
-    trace() {}, debug() {}, info() {}, warn() {}, error() {}, critical() {},
+    trace() {},
+    debug() {},
+    info(msg) {
+      if (typeof msg === 'string' && msg.includes('[Antigravity]')) {
+        process.stderr.write(msg + '\\n');
+      }
+    },
+    warn(msg) {
+      if (typeof msg === 'string') {
+        process.stderr.write('[warn] ' + msg + '\\n');
+      }
+    },
+    error(msg) {
+      if (typeof msg === 'string') {
+        process.stderr.write('[error] ' + msg + '\\n');
+      }
+    },
+    critical(msg) {
+      if (typeof msg === 'string') {
+        process.stderr.write('[critical] ' + msg + '\\n');
+      }
+    },
     setLevel() {}, setPattern() {}, clearFormatters() {}, flush() {}, drop() {},
   };
 }

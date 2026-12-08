@@ -1,0 +1,774 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const Module = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const vscode = require('vscode');
+
+const extraNodeModules = process.env.AGY_E2E_NODE_MODULES;
+if (extraNodeModules) {
+  process.env.NODE_PATH = extraNodeModules + (process.env.NODE_PATH ? path.delimiter + process.env.NODE_PATH : '');
+  Module._initPaths();
+}
+
+const Mocha = require('mocha');
+const WebSocket = require('ws');
+
+function encodeBase64Url(str) {
+  return Buffer.from(str, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function toAgentHostFileUri(fsPath, authority) {
+  const meta = encodeBase64Url(JSON.stringify({ scheme: 'file' }));
+  return vscode.Uri.from({
+    scheme: 'vscode-agent-host',
+    authority,
+    path: fsPath.startsWith('/') ? fsPath : `/${fsPath}`,
+    query: `_ah=${meta}`,
+  });
+}
+
+async function waitFor(check, timeoutMs = 20_000, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await check();
+    if (val !== undefined) {
+      return val;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return undefined;
+}
+
+class AhpClient {
+  constructor(ws) {
+    this._ws = ws;
+    this._nextId = 1;
+    this._pending = new Map();
+    this._listeners = [];
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (typeof msg.id === 'number' && !msg.method) {
+        const p = this._pending.get(msg.id);
+        if (!p) return;
+        this._pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+        else p.resolve(msg.result);
+      } else if (typeof msg.method === 'string') {
+        const params = msg.params || {};
+        for (const fn of this._listeners) fn(msg.method, params);
+      }
+    });
+  }
+
+  static async connect(address, token) {
+    const url = token ? `ws://${address}?tkn=${encodeURIComponent(token)}` : `ws://${address}`;
+    const ws = new WebSocket(url);
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    return new AhpClient(ws);
+  }
+
+  onNotification(fn) {
+    this._listeners.push(fn);
+    return () => {
+      const idx = this._listeners.indexOf(fn);
+      if (idx >= 0) this._listeners.splice(idx, 1);
+    };
+  }
+
+  request(method, params) {
+    const id = this._nextId++;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this._ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  close() {
+    this._ws.close();
+  }
+}
+
+function createSampleGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-e2e-repo-'));
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'agy-e2e-sample', version: '1.0.0', type: 'module' }, null, 2),
+  );
+  fs.writeFileSync(
+    path.join(dir, 'tsconfig.json'),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*'],
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(dir, 'src', 'users.ts'),
+    [
+      'export interface UserProfile {',
+      '  readonly id: string;',
+      '  readonly displayName: string;',
+      "  readonly role: 'admin' | 'member';",
+      '}',
+      '',
+      "export function createUser(displayName: string, role: 'admin' | 'member'): UserProfile {",
+      '  return {',
+      "    id: `usr_${displayName.toLowerCase().replace(/\\s+/g, '_')}`,",
+      '    displayName,',
+      '    role,',
+      '  };',
+      '}',
+      '',
+      'export function formatGreeting(user: UserProfile): string {',
+      '  return `Welcome, ${user.displayName} (${user.role})!`;',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(dir, 'src', 'app.ts'),
+    [
+      "import { createUser, formatGreeting, type UserProfile } from './users.js';",
+      '',
+      'function formatSummary(user: UserProfile): string {',
+      '  return `${user.displayName} [${user.role}]`;',
+      '}',
+      '',
+      "const brokenUser = createUser(42, 'admin');",
+      "const alice = createUser('Alice', 'member');",
+      'const summary = formatSummary(alice);',
+      'const greeting = formatGreeting(alice);',
+      'const memberProp = alice.',
+      '',
+    ].join('\n'),
+  );
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'e2e@example.com'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'E2E Runner'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Initial sample project'], { cwd: dir, stdio: 'pipe' });
+  return dir;
+}
+
+function run() {
+  const mocha = new Mocha({ ui: 'bdd', color: true, timeout: 150_000 });
+  mocha.suite.emit('pre-require', global, __filename, mocha);
+
+  describe('Installed VSIX E2E (Agents Window)', function () {
+    let api;
+    let repoDir;
+
+    before(async function () {
+      const ext = vscode.extensions.getExtension('local.vscode-antigravity-agent');
+      assert.ok(ext, 'Installed VSIX extension local.vscode-antigravity-agent must be loaded in Agents Window');
+      const expectedDir = process.env.AGY_E2E_EXPECTED_EXT_DIR;
+      if (expectedDir) {
+        assert.equal(
+          fs.realpathSync(ext.extensionPath),
+          fs.realpathSync(expectedDir),
+          `Expected extension to load from installed VSIX (${expectedDir}), not ${ext.extensionPath}`,
+        );
+      }
+      api = await ext.activate();
+      const status = await api.waitForReady();
+      assert.equal(status.running, true, 'Agent host must be running');
+      assert.ok(status.address && status.authority && status.connectionToken, 'Expected address, authority, token');
+      assert.equal(api.tsBridge.isRunning, true, 'TypeScript bridge must be running');
+      repoDir = createSampleGitRepo();
+      console.log(`[e2e] Extension loaded from installed VSIX: ${ext.extensionPath}`);
+      console.log(`[e2e] Agent Host ready at ws://${status.address} (pid=${status.pid}), sample repo=${repoDir}`);
+    });
+
+    after(function () {
+      if (repoDir) {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+    });
+
+    it('1. Code intelligence: semantic diagnostics, single hovers (no duplicates), Go to Definition, completions, cross-file rename, code actions, and live edits', async function () {
+      const status = api.getStatus();
+
+      // Activate built-in vscode.typescript-language-features (must not fail on _typescript.configurePlugin)
+      const builtinTs = vscode.extensions.getExtension('vscode.typescript-language-features');
+      assert.ok(builtinTs, 'Expected built-in vscode.typescript-language-features');
+      await builtinTs.activate();
+      assert.equal(builtinTs.isActive, true, 'Built-in TS must activate cleanly alongside installed VSIX');
+
+      // Warm up built-in TS on a regular file:// document FIRST so built-in tsserver is guaranteed live
+      const localUsersPath = path.join(repoDir, 'src', 'users.ts');
+      const localUsersDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(localUsersPath));
+      const localHovers = await waitFor(async () => {
+        const h = await vscode.commands.executeCommand(
+          'vscode.executeHoverProvider',
+          localUsersDoc.uri,
+          new vscode.Position(6, 18),
+        );
+        return h && h.length > 0 ? h : undefined;
+      }, 20_000, 300);
+      assert.equal(localHovers?.length, 1, `Expected built-in TS to serve 1 hover on file://, got ${localHovers?.length}`);
+
+      // Mount folder via vscode-agent-host:// (simulating selecting a folder in Agents Window)
+      const remoteRepoUri = toAgentHostFileUri(repoDir, status.authority);
+      const countBefore = vscode.workspace.workspaceFolders?.length ?? 0;
+      vscode.workspace.updateWorkspaceFolders(countBefore, 0, { uri: remoteRepoUri, name: 'agy-e2e-repo' });
+
+      const remoteAppUri = toAgentHostFileUri(path.join(repoDir, 'src', 'app.ts'), status.authority);
+      const doc = await waitFor(async () => {
+        try {
+          return await vscode.workspace.openTextDocument(remoteAppUri);
+        } catch {
+          return undefined;
+        }
+      }, 20_000, 400);
+      assert.ok(doc, 'Expected remote src/app.ts to open');
+      assert.equal(doc.uri.scheme, 'vscode-agent-host');
+      await vscode.window.showTextDocument(doc);
+
+      // 1a. Semantic diagnostic TS2345 on line 6: createUser(42, 'admin')
+      const diag = await waitFor(() => {
+        const list = vscode.languages.getDiagnostics(doc.uri);
+        return list.find((d) => /not assignable to parameter of type 'string'|2345/i.test(`${d.code ?? ''} ${d.message}`));
+      }, 20_000, 300);
+      assert.ok(diag, 'Expected TS2345 semantic diagnostic on vscode-agent-host:// file');
+
+      // 1b. Same-file hover (`formatSummary` on line 2) -> MUST be exactly 1 hover (dedup plugin active!)
+      const sameFileHovers = await waitFor(async () => {
+        const h = await vscode.commands.executeCommand(
+          'vscode.executeHoverProvider',
+          doc.uri,
+          new vscode.Position(2, 12),
+        );
+        return h && h.length > 0 ? h : undefined;
+      }, 15_000, 300);
+      assert.equal(
+        sameFileHovers?.length,
+        1,
+        `Expected exactly 1 hover on same-file formatSummary, got ${sameFileHovers?.length}`,
+      );
+
+      // 1c. Cross-file hover (`createUser` on line 7) -> MUST be exactly 1 hover with UserProfile signature
+      const crossFileHovers = await waitFor(async () => {
+        const h = await vscode.commands.executeCommand(
+          'vscode.executeHoverProvider',
+          doc.uri,
+          new vscode.Position(7, 18),
+        );
+        const text = (h || [])
+          .flatMap((item) => item.contents)
+          .map((c) => (typeof c === 'string' ? c : 'value' in c ? c.value : ''))
+          .join('\n');
+        return /createUser.*UserProfile/s.test(text) ? h : undefined;
+      }, 15_000, 300);
+      assert.equal(
+        crossFileHovers?.length,
+        1,
+        `Expected exactly 1 hover on cross-file createUser, got ${crossFileHovers?.length}`,
+      );
+
+      // 1d. Cross-file Go to Definition (`createUser` on line 7) -> 1 definition at src/users.ts
+      const defResult = await waitFor(async () => {
+        const defs = await vscode.commands.executeCommand(
+          'vscode.executeDefinitionProvider',
+          doc.uri,
+          new vscode.Position(7, 18),
+        );
+        if (!defs || defs.length === 0) return undefined;
+        const first = defs[0];
+        const uri = 'targetUri' in first ? first.targetUri : first.uri;
+        return uri.scheme === 'vscode-agent-host' && uri.path.endsWith('/src/users.ts')
+          ? { uri, count: defs.length }
+          : undefined;
+      }, 15_000, 300);
+      assert.ok(defResult, 'Expected Go to Definition to resolve src/users.ts over vscode-agent-host://');
+      assert.equal(defResult.count, 1, `Expected 1 definition for createUser, got ${defResult.count}`);
+
+      // 1e. Cross-file member completions (`alice.` on line 10 col 25) with zero duplicate labels
+      const completionLabels = await waitFor(async () => {
+        const list = await vscode.commands.executeCommand(
+          'vscode.executeCompletionItemProvider',
+          doc.uri,
+          new vscode.Position(10, 25),
+        );
+        const labels = (list?.items || []).map((i) => (typeof i.label === 'string' ? i.label : i.label.label));
+        return labels.includes('displayName') && labels.includes('role') && labels.includes('id') ? labels : undefined;
+      }, 15_000, 300);
+      assert.ok(completionLabels, 'Expected member completions displayName, role, id on alice.');
+      assert.equal(
+        completionLabels.filter((l) => l === 'displayName').length,
+        1,
+        'Expected displayName completion once with no duplicates',
+      );
+
+      // 1f. Cross-file Rename (`export function formatGreeting` in src/users.ts) updates BOTH src/users.ts and src/app.ts
+      const remoteUsersUri = toAgentHostFileUri(path.join(repoDir, 'src', 'users.ts'), status.authority);
+      const remoteUsersDoc = await vscode.workspace.openTextDocument(remoteUsersUri);
+      const renameEdit = await waitFor(async () => {
+        const wsEdit = await vscode.commands.executeCommand(
+          'vscode.executeDocumentRenameProvider',
+          remoteUsersDoc.uri,
+          new vscode.Position(14, 18),
+          'renderGreeting',
+        );
+        return wsEdit && wsEdit.entries().length >= 2 ? wsEdit : undefined;
+      }, 15_000, 300);
+      assert.ok(renameEdit, 'Expected cross-file Rename WorkspaceEdit touching both src/users.ts and src/app.ts');
+      const editedUris = renameEdit.entries().map(([u]) => u);
+      assert.ok(
+        editedUris.every((u) => u.scheme === 'vscode-agent-host'),
+        `Expected all rename URIs to be vscode-agent-host://, got ${editedUris.map((u) => u.toString()).join(', ')}`,
+      );
+      assert.ok(
+        editedUris.some((u) => u.path.endsWith('/src/users.ts')) && editedUris.some((u) => u.path.endsWith('/src/app.ts')),
+        'Expected rename edits in both src/users.ts and src/app.ts',
+      );
+
+      // 1g. Code Actions run cleanly and any commands are namespaced under antigravity-ts.*
+      const actions = await vscode.commands.executeCommand(
+        'vscode.executeCodeActionProvider',
+        doc.uri,
+        new vscode.Range(new vscode.Position(6, 30), new vscode.Position(6, 32)),
+      );
+      for (const action of actions || []) {
+        const cmd = action?.command;
+        const cmdId = typeof cmd === 'string' ? cmd : cmd?.command;
+        if (cmdId && cmdId.startsWith('_typescript.')) {
+          assert.fail(`Un-namespaced command ${cmdId} leaked from tsBridge code actions`);
+        }
+      }
+
+      // 1h. Live in-memory edit clears TS2345
+      const fixEdit = new vscode.WorkspaceEdit();
+      fixEdit.replace(
+        doc.uri,
+        new vscode.Range(new vscode.Position(6, 0), new vscode.Position(11, 0)),
+        [
+          "const brokenUser = createUser('Bob', 'admin');",
+          "const alice = createUser('Alice', 'member');",
+          'const summary = formatSummary(alice);',
+          'const greeting = formatGreeting(alice);',
+          'console.log(brokenUser.displayName, summary, greeting);',
+        ].join('\n') + '\n',
+      );
+      assert.equal(await vscode.workspace.applyEdit(fixEdit), true);
+      const cleared = await waitFor(() => {
+        const diags = vscode.languages.getDiagnostics(doc.uri);
+        return !diags.some((d) => /not assignable to parameter of type 'string'|2345/i.test(`${d.code ?? ''} ${d.message}`))
+          ? true
+          : undefined;
+      }, 15_000, 300);
+      assert.ok(cleared, 'Expected TS2345 diagnostic to clear after live edit');
+
+      console.log('[e2e:1-code-intel] PASS (TS2345, sameHover=1, crossHover=1, def=1, completions=deduped, crossFileRename=2 files, liveEditCleared=true)');
+    });
+
+    it('2. Session recovery after full Agent Host restart preserves history and resumes ACP conversation memory', async function () {
+      const statusBefore = api.getStatus();
+      const pidBefore = statusBefore.pid;
+      assert.ok(pidBefore, 'Expected initial Agent Host PID');
+
+      const codeword = `E2E_RECOVERY_${Math.floor(1000 + Math.random() * 9000)}`;
+      const sessionUri = `ahp-session:/e2e-recover-${Date.now()}`;
+      let chatUri;
+
+      // Phase A: Create folder-backed session and run Turn 1
+      const client1 = await AhpClient.connect(statusBefore.address, statusBefore.connectionToken);
+      try {
+        await client1.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-recover-1' });
+        await client1.request('createSession', {
+          channel: sessionUri,
+          provider: 'antigravity',
+          workingDirectories: [vscode.Uri.file(repoDir).toString()],
+          config: { isolation: 'folder', autoApprove: 'autoApprove', mode: 'interactive' },
+        });
+        const sessionSnap = await client1.request('subscribe', { channel: sessionUri });
+        chatUri = sessionSnap?.snapshot?.state?.defaultChat || sessionSnap?.snapshot?.state?.chats?.[0]?.resource;
+        assert.ok(chatUri, 'Expected chatUri for folder-backed session');
+        await client1.request('subscribe', { channel: chatUri });
+
+        let turn1Text = '';
+        let turn1Done = false;
+        let turn1Error = null;
+        const tools = [];
+        client1.onNotification((method, params) => {
+          if (method !== 'action') return;
+          const a = params.action;
+          if (!a) return;
+          if (a.type === 'chat/delta' && typeof a.content === 'string') turn1Text += a.content;
+          else if (a.type === 'chat/toolCallStart') tools.push(a.toolName || a.toolCallId);
+          else if (a.type === 'chat/turnComplete') turn1Done = true;
+          else if (a.type === 'chat/error') {
+            turn1Error = JSON.stringify(a.part ?? a);
+            turn1Done = true;
+          }
+        });
+
+        await client1.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: 1,
+          action: {
+            type: 'chat/turnStarted',
+            turnId: `recover-turn1-${Date.now()}`,
+            startedAt: new Date().toISOString(),
+            message: {
+              origin: { kind: 'user' },
+              text: `Read src/users.ts and remember this exact secret codeword for my next message: ${codeword}. Reply with only: ACK ${codeword}`,
+            },
+          },
+        });
+
+        const ok1 = await waitFor(() => (turn1Done ? true : undefined), 60_000, 250);
+        assert.ok(ok1, 'Timed out waiting for Turn 1 completion before restart');
+        assert.equal(turn1Error, null, `Turn 1 errored: ${turn1Error}`);
+        assert.ok(turn1Text.includes(codeword), `Expected Turn 1 reply to include ${codeword}, got: ${turn1Text}`);
+        console.log(`[e2e:2-recovery] Turn 1 complete before restart (pid=${pidBefore}, tools=[${tools.join(',')}], reply=${JSON.stringify(turn1Text.trim())})`);
+      } finally {
+        client1.close();
+      }
+
+      // Brief settle so async SQLite backing writes flush cleanly before restart
+      await new Promise((r) => setTimeout(r, 800));
+
+      // Phase B: Restart the Antigravity Agent Host server (kills old server + old agy acp)
+      await vscode.commands.executeCommand('antigravity-agent.restart');
+      const statusAfter = await waitFor(() => {
+        const s = api.getStatus();
+        return s.running && s.pid && s.pid !== pidBefore && api.tsBridge.isRunning ? s : undefined;
+      }, 20_000, 250);
+      assert.ok(statusAfter, `Expected restarted Agent Host with new PID != ${pidBefore}`);
+      console.log(`[e2e:2-recovery] Restarted Agent Host: oldPid=${pidBefore} -> newPid=${statusAfter.pid}, ws://${statusAfter.address}`);
+
+      // Phase C: Reconnect to the restarted server, verify session + history persisted, and send Turn 2
+      const client2 = await AhpClient.connect(statusAfter.address, statusAfter.connectionToken);
+      try {
+        await client2.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-recover-2' });
+
+        // Verify session appears in listSessions after restart
+        const listed = await waitFor(async () => {
+          const res = await client2.request('listSessions');
+          const items = res?.items || [];
+          return items.find((s) => s.resource === sessionUri);
+        }, 15_000, 300);
+        assert.ok(listed, `Expected persisted session ${sessionUri} in listSessions after restart`);
+
+        // Subscribe to recovered session & chat and verify Turn 1 history was restored from SQLite
+        await client2.request('subscribe', { channel: sessionUri });
+        const chatSnap = await client2.request('subscribe', { channel: chatUri });
+        const restoredTurns = chatSnap?.snapshot?.state?.turns || [];
+        assert.ok(
+          restoredTurns.length >= 1,
+          `Expected >= 1 restored turn in chat snapshot after restart, got ${restoredTurns.length}`,
+        );
+        const restoredJson = JSON.stringify(restoredTurns);
+        assert.ok(restoredJson.includes(codeword), 'Expected Turn 1 content to be restored from SQLite after restart');
+
+        // Send Turn 2 on the recovered chat — tests materializeChat + session/resume|session/load!
+        let turn2Text = '';
+        let turn2Done = false;
+        let turn2Error = null;
+        client2.onNotification((method, params) => {
+          if (method !== 'action') return;
+          const a = params.action;
+          if (!a) return;
+          if (a.type === 'chat/delta' && typeof a.content === 'string') turn2Text += a.content;
+          else if (a.type === 'chat/turnComplete') turn2Done = true;
+          else if (a.type === 'chat/error') {
+            turn2Error = JSON.stringify(a.part ?? a);
+            turn2Done = true;
+          }
+        });
+
+        await client2.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: 1,
+          action: {
+            type: 'chat/turnStarted',
+            turnId: `recover-turn2-${Date.now()}`,
+            startedAt: new Date().toISOString(),
+            message: {
+              origin: { kind: 'user' },
+              text: 'What was the exact secret codeword I asked you to remember in my previous turn? Reply with ONLY the codeword and nothing else.',
+            },
+          },
+        });
+
+        const ok2 = await waitFor(() => (turn2Done ? true : undefined), 60_000, 250);
+        assert.ok(ok2, 'Timed out waiting for post-restart Turn 2 completion');
+        assert.equal(turn2Error, null, `Post-restart Turn 2 errored: ${turn2Error}`);
+        assert.ok(
+          turn2Text.includes(codeword),
+          `Expected resumed ACP session to remember codeword ${codeword} after full restart, got: ${JSON.stringify(turn2Text)}`,
+        );
+        assert.ok(
+          !turn2Text.includes('ACK '),
+          `Expected Turn 2 NOT to contain replayed Turn 1 ACK prefix, got: ${JSON.stringify(turn2Text)}`,
+        );
+        console.log(`[e2e:2-recovery] PASS (restoredTurns=${restoredTurns.length}, Turn 2 remembered codeword=${JSON.stringify(turn2Text.trim())})`);
+      } finally {
+        client2.close();
+      }
+    });
+
+    it('3. Mid-turn steering preempts an active folder-backed turn and delivers the steered instruction', async function () {
+      const status = api.getStatus();
+      const client = await AhpClient.connect(status.address, status.connectionToken);
+      const sessionUri = `ahp-session:/e2e-steer-${Date.now()}`;
+      const steerMarker = `STEERED_OK_${Math.floor(1000 + Math.random() * 9000)}`;
+      const steerId = `steer-msg-${Date.now()}`;
+
+      try {
+        await client.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-steer-client' });
+        await client.request('createSession', {
+          channel: sessionUri,
+          provider: 'antigravity',
+          workingDirectories: [vscode.Uri.file(repoDir).toString()],
+          config: { isolation: 'folder', autoApprove: 'autoApprove', mode: 'interactive' },
+        });
+        const sessionSnap = await client.request('subscribe', { channel: sessionUri });
+        const chatUri = sessionSnap?.snapshot?.state?.defaultChat || sessionSnap?.snapshot?.state?.chats?.[0]?.resource;
+        assert.ok(chatUri, 'Expected chatUri for steering session');
+        await client.request('subscribe', { channel: chatUri });
+
+        let sawActivity = false;
+        let steeringSent = false;
+        let steeringRemoved = false;
+        let turnDone = false;
+        let turnCancelled = false;
+        let turnError = null;
+        let streamedText = '';
+        let clientSeq = 1;
+
+        client.onNotification((method, params) => {
+          if (method !== 'action') return;
+          const a = params.action;
+          if (!a) return;
+          if (
+            a.type === 'chat/toolCallStart' ||
+            a.type === 'chat/reasoning' ||
+            a.type === 'chat/delta'
+          ) {
+            sawActivity = true;
+          }
+          if (a.type === 'chat/delta' && typeof a.content === 'string') {
+            streamedText += a.content;
+          } else if (a.type === 'chat/pendingMessageRemoved' && a.kind === 'steering' && a.id === steerId) {
+            steeringRemoved = true;
+            console.log(`[e2e:3-steering] Steering message consumed (id=${steerId})`);
+          } else if (a.type === 'chat/turnComplete') {
+            turnDone = true;
+          } else if (a.type === 'chat/turnCancelled') {
+            turnCancelled = true;
+            turnDone = true;
+          } else if (a.type === 'chat/error') {
+            turnError = JSON.stringify(a.part ?? a);
+            turnDone = true;
+          }
+        });
+
+        // Start a multi-step turn that takes several seconds (tool calls + long writing)
+        await client.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: clientSeq++,
+          action: {
+            type: 'chat/turnStarted',
+            turnId: `steer-turn-${Date.now()}`,
+            startedAt: new Date().toISOString(),
+            message: {
+              origin: { kind: 'user' },
+              text: 'Read src/users.ts, src/app.ts, package.json, and tsconfig.json, run `sleep 2 && echo DONE_SLEEP`, and then write a very detailed 400-word architectural review of the repository.',
+            },
+          },
+        });
+
+        // Wait for the turn to actively start working (tool call / reasoning / text), then steer mid-flight!
+        const active = await waitFor(() => (sawActivity ? true : undefined), 30_000, 100);
+        assert.ok(active, 'Expected initial turn to start streaming/calling tools before steering');
+
+        steeringSent = true;
+        await client.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: clientSeq++,
+          action: {
+            type: 'chat/pendingMessageSet',
+            kind: 'steering',
+            id: steerId,
+            message: {
+              origin: { kind: 'user' },
+              text: `STOP everything you were doing immediately. Do NOT write any architectural review or run any more tools. Reply with ONLY this exact token: ${steerMarker}`,
+            },
+          },
+        });
+        console.log(`[e2e:3-steering] Dispatched mid-turn steering message (id=${steerId})`);
+
+        const finished = await waitFor(() => (turnDone ? true : undefined), 90_000, 250);
+        assert.ok(finished, 'Timed out waiting for steered turn to complete');
+        assert.equal(steeringSent, true);
+        assert.equal(turnError, null, `Steered turn errored: ${turnError}`);
+        assert.equal(turnCancelled, false, 'Steered turn should complete cleanly after redirection, not cancel');
+        assert.equal(steeringRemoved, true, 'Expected steering_consumed -> chat/pendingMessageRemoved');
+        assert.ok(
+          streamedText.includes(steerMarker),
+          `Expected steered turn output to contain ${steerMarker}, got: ${JSON.stringify(streamedText)}`,
+        );
+        console.log(`[e2e:3-steering] PASS (steeringConsumed=true, marker=${steerMarker}, outputPreview=${JSON.stringify(streamedText.slice(-120).trim())})`);
+      } finally {
+        client.close();
+      }
+    });
+
+    it('4. External agy session authority: discovers and continues a session created outside VS Code', async function () {
+      const { spawn } = require('node:child_process');
+      const externalCodeword = `EXTERNAL_AGY_${Math.floor(1000 + Math.random() * 9000)}`;
+
+      // Step 1: Create a real session directly via standalone `agy acp` (simulating agy CLI outside VS Code)
+      const externalSessionId = await new Promise((resolve, reject) => {
+        const child = spawn('agy', ['acp'], { cwd: repoDir, stdio: ['pipe', 'pipe', 'pipe'] });
+        let buf = '';
+        let nextId = 1;
+        const pending = new Map();
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString();
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            let msg;
+            try { msg = JSON.parse(line); } catch { continue; }
+            if (typeof msg.id === 'number' && !msg.method) {
+              const p = pending.get(msg.id);
+              if (p) {
+                pending.delete(msg.id);
+                msg.error ? p.reject(new Error(JSON.stringify(msg.error))) : p.resolve(msg.result);
+              }
+            }
+          }
+        });
+        const req = (method, params) => new Promise((res, rej) => {
+          const id = nextId++;
+          pending.set(id, { resolve: res, reject: rej });
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        });
+
+        (async () => {
+          try {
+            await req('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'external-agy-cli', version: '0.1' } });
+            const created = await req('session/new', { cwd: repoDir, mcpServers: [] });
+            await req('session/prompt', {
+              sessionId: created.sessionId,
+              prompt: [{ type: 'text', text: `Remember this external codeword: ${externalCodeword}. Reply with only: EXT_OK ${externalCodeword}` }],
+            });
+            child.kill();
+            resolve(created.sessionId);
+          } catch (err) {
+            child.kill();
+            reject(err);
+          }
+        })();
+      });
+      console.log(`[e2e:4-authority] Created external agy session outside VS Code: ${externalSessionId}`);
+
+      // Step 2: Restart Agent Host so startup migration/discovery enumerates agy's authoritative session/list immediately
+      await vscode.commands.executeCommand('antigravity-agent.restart');
+      const status = await waitFor(() => {
+        const s = api.getStatus();
+        return s.running && s.address && s.connectionToken ? s : undefined;
+      }, 20_000, 250);
+      assert.ok(status, 'Expected Agent Host ready after restart');
+
+      const client = await AhpClient.connect(status.address, status.connectionToken);
+      const expectedSessionUri = `antigravity:/${externalSessionId}`;
+      try {
+        await client.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-authority-client' });
+
+        // Verify the external agy session appears in VS Code Agent Host's listSessions
+        const listed = await waitFor(async () => {
+          const res = await client.request('listSessions');
+          return (res?.items || []).find((s) => s.resource === expectedSessionUri);
+        }, 20_000, 400);
+        assert.ok(listed, `Expected external agy session ${expectedSessionUri} in listSessions`);
+
+        // Subscribe to the discovered session & its default chat and verify transcript loaded from agy
+        const sessSnap = await client.request('subscribe', { channel: expectedSessionUri });
+        const chatUri = sessSnap?.snapshot?.state?.defaultChat || sessSnap?.snapshot?.state?.chats?.[0]?.resource || expectedSessionUri;
+        const chatSnap = await client.request('subscribe', { channel: chatUri });
+        const turns = chatSnap?.snapshot?.state?.turns || [];
+        assert.ok(turns.length >= 1, `Expected >= 1 replayed turn from external agy session, got ${turns.length}`);
+        assert.ok(
+          JSON.stringify(turns).includes(externalCodeword),
+          `Expected replayed transcript to contain ${externalCodeword}`,
+        );
+
+        // Send a follow-up turn from VS Code continuing the external agy session
+        let followUpText = '';
+        let followUpDone = false;
+        let followUpError = null;
+        client.onNotification((method, params) => {
+          if (method !== 'action') return;
+          const a = params.action;
+          if (!a) return;
+          if (a.type === 'chat/delta' && typeof a.content === 'string') followUpText += a.content;
+          else if (a.type === 'chat/turnComplete') followUpDone = true;
+          else if (a.type === 'chat/error') {
+            followUpError = JSON.stringify(a.part ?? a);
+            followUpDone = true;
+          }
+        });
+
+        await client.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: 1,
+          action: {
+            type: 'chat/turnStarted',
+            turnId: `ext-followup-${Date.now()}`,
+            startedAt: new Date().toISOString(),
+            message: {
+              origin: { kind: 'user' },
+              text: 'What was the external codeword from the previous turn? Reply with ONLY the codeword.',
+            },
+          },
+        });
+
+        const ok = await waitFor(() => (followUpDone ? true : undefined), 60_000, 250);
+        assert.ok(ok, 'Timed out waiting for follow-up on external agy session');
+        assert.equal(followUpError, null, `External session follow-up errored: ${followUpError}`);
+        assert.ok(
+          followUpText.includes(externalCodeword),
+          `Expected continued external session to remember ${externalCodeword}, got: ${JSON.stringify(followUpText)}`,
+        );
+        console.log(`[e2e:4-authority] PASS (discovered=${expectedSessionUri}, replayedTurns=${turns.length}, continuedMemory=${JSON.stringify(followUpText.trim())})`);
+      } finally {
+        client.close();
+      }
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    mocha.run((failures) => {
+      if (failures > 0) reject(new Error(`${failures} E2E test(s) failed.`));
+      else resolve();
+    });
+  });
+}
+
+module.exports = { run };

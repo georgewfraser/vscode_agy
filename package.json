@@ -102,6 +102,7 @@
     "install:vscode": "node scripts/install-vscode.mjs",
     "package:vsix": "node scripts/install-vscode.mjs --package-only",
     "test:installer": "node --test test/runtime-arguments.test.mjs",
+    "test:e2e": "node test/e2e-vsix/run-e2e.mjs",
     "pretest": "npm run compile",
     "test": "npm run test:installer && vscode-test"
   },
