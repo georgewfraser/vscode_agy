@@ -104,9 +104,10 @@ process.exit(process.env.INSTALL_FAIL === '1' ? 1 : 0);
 		}
 		const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 		assert.equal(calls.length, 4);
+		const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
 		for (const args of calls) {
 			assert.equal(args[0], '--install-extension');
-			assert.ok(args[1].endsWith('/vscode-antigravity-agent-0.2.0.vsix'));
+			assert.ok(args[1].endsWith(`/${pkg.name}-${pkg.version}.vsix`));
 			assert.equal(args[2], '--force');
 		}
 	} finally {

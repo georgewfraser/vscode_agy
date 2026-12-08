@@ -1,0 +1,407 @@
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import {
+  ExecuteCommandRequest,
+  LanguageClient,
+  type DynamicFeature,
+  type ExecuteCommandParams,
+  type ExecuteCommandRegistrationOptions,
+  type FeatureState,
+  type LanguageClientOptions,
+  type RegistrationData,
+  type ServerCapabilities,
+  type ServerOptions,
+  type StaticFeature,
+} from 'vscode-languageclient/node';
+
+const SUPPORTED_LANGUAGES = [
+  'typescript',
+  'typescriptreact',
+  'javascript',
+  'javascriptreact',
+] as const;
+
+const COMMAND_PREFIX = 'antigravity-ts.';
+const TS_DEDUP_PLUGIN_NAME = 'antigravity-ts-dedup-plugin';
+const TS_BRIDGE_AUTHORITY_ENV = 'ANTIGRAVITY_TS_BRIDGE_AUTHORITY';
+
+interface BuiltinTypeScriptApiV0 {
+  configurePlugin(pluginId: string, configuration: Record<string, unknown>): void;
+}
+
+interface BuiltinTypeScriptExtensionExports {
+  getAPI?(version: number): BuiltinTypeScriptApiV0 | undefined;
+}
+
+function encodeBase64Url(str: string): string {
+  return Buffer.from(str, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+const FILE_SCHEME_META_QUERY = `_ah=${encodeBase64Url(JSON.stringify({ scheme: 'file' }))}`;
+
+export function toAgentHostFileUri(fsPath: string, authority: string): vscode.Uri {
+  const normalizedPath = fsPath.startsWith('/') ? fsPath : `/${fsPath}`;
+  return vscode.Uri.from({
+    scheme: 'vscode-agent-host',
+    authority,
+    path: normalizedPath,
+    query: FILE_SCHEME_META_QUERY,
+  });
+}
+
+function namespaceCommandId(command: string): string {
+  return command.startsWith(COMMAND_PREFIX) ? command : `${COMMAND_PREFIX}${command}`;
+}
+
+function rewriteCodeActionCommands(
+  items: Array<vscode.Command | vscode.CodeAction> | null | undefined,
+): Array<vscode.Command | vscode.CodeAction> | null | undefined {
+  if (!items) {
+    return items;
+  }
+  return items.map((item) => {
+    if ('command' in item && item.command && typeof item.command === 'object') {
+      item.command = {
+        ...item.command,
+        command: namespaceCommandId(item.command.command),
+      };
+      return item;
+    }
+    if ('command' in item && typeof item.command === 'string') {
+      return {
+        ...item,
+        command: namespaceCommandId(item.command),
+      };
+    }
+    return item;
+  });
+}
+
+/**
+ * Replaces vscode-languageclient's built-in ExecuteCommandFeature so server
+ * commands advertised by typescript-language-server (such as
+ * `_typescript.configurePlugin`) are registered under an `antigravity-ts.`
+ * prefix instead of colliding with VS Code's built-in
+ * `vscode.typescript-language-features` extension.
+ */
+class NamespacedExecuteCommandFeature implements DynamicFeature<ExecuteCommandRegistrationOptions> {
+  private readonly _commands = new Map<string, vscode.Disposable[]>();
+
+  constructor(private readonly _client: LanguageClient) {}
+
+  getState(): FeatureState {
+    return {
+      kind: 'workspace',
+      id: this.registrationType.method,
+      registrations: this._commands.size > 0,
+    };
+  }
+
+  get registrationType() {
+    return ExecuteCommandRequest.type;
+  }
+
+  fillClientCapabilities(capabilities: { workspace?: { executeCommand?: { dynamicRegistration?: boolean } } }): void {
+    capabilities.workspace = capabilities.workspace ?? {};
+    capabilities.workspace.executeCommand = capabilities.workspace.executeCommand ?? {};
+    capabilities.workspace.executeCommand.dynamicRegistration = true;
+  }
+
+  initialize(capabilities: ServerCapabilities): void {
+    if (!capabilities.executeCommandProvider) {
+      return;
+    }
+    this.register({
+      id: `init-${Date.now()}`,
+      registerOptions: { ...capabilities.executeCommandProvider },
+    });
+  }
+
+  register(data: RegistrationData<ExecuteCommandRegistrationOptions>): void {
+    const commands = data.registerOptions?.commands;
+    if (!commands?.length) {
+      return;
+    }
+    const disposables: vscode.Disposable[] = [];
+    for (const rawCommand of commands) {
+      const namespaced = namespaceCommandId(rawCommand);
+      disposables.push(
+        vscode.commands.registerCommand(namespaced, (...args: unknown[]) => {
+          const params: ExecuteCommandParams = {
+            command: rawCommand,
+            arguments: args,
+          };
+          return this._client.sendRequest(ExecuteCommandRequest.type, params);
+        }),
+      );
+    }
+    this._commands.set(data.id, disposables);
+  }
+
+  unregister(id: string): void {
+    const disposables = this._commands.get(id);
+    if (disposables) {
+      this._commands.delete(id);
+      for (const d of disposables) {
+        d.dispose();
+      }
+    }
+  }
+
+  clear(): void {
+    for (const list of this._commands.values()) {
+      for (const d of list) {
+        d.dispose();
+      }
+    }
+    this._commands.clear();
+  }
+}
+
+class NamespacedCommandLanguageClient extends LanguageClient {
+  override registerFeature(feature: StaticFeature | DynamicFeature<unknown>): void {
+    if (
+      'registrationType' in feature &&
+      feature.registrationType?.method === ExecuteCommandRequest.type.method
+    ) {
+      super.registerFeature(new NamespacedExecuteCommandFeature(this));
+      return;
+    }
+    super.registerFeature(feature);
+  }
+}
+
+export class AntigravityTypeScriptBridge implements vscode.Disposable {
+  private _client: LanguageClient | undefined;
+  private _authority: string | undefined;
+  private _startPromise: Promise<void> | undefined;
+  private readonly _uriCache = new Map<string, vscode.Uri>();
+  private _disposed = false;
+
+  constructor(private readonly _output: vscode.LogOutputChannel) {}
+
+  get isRunning(): boolean {
+    return Boolean(this._client && this._client.isRunning());
+  }
+
+  get authority(): string | undefined {
+    return this._authority;
+  }
+
+  async start(authority: string): Promise<void> {
+    if (this._disposed) {
+      return;
+    }
+    const enabled = vscode.workspace
+      .getConfiguration('antigravityAgent')
+      .get<boolean>('typescriptIntelligence', true);
+    if (!enabled) {
+      this._output.appendLine('[ts-bridge] Disabled by antigravityAgent.typescriptIntelligence setting.');
+      return;
+    }
+    if (this._client && this._authority === authority && this._client.isRunning()) {
+      return;
+    }
+    if (this._startPromise) {
+      await this._startPromise;
+      if (this._authority === authority && this._client?.isRunning()) {
+        return;
+      }
+    }
+    await this.stop();
+    this._startPromise = this._startInternal(authority).finally(() => {
+      this._startPromise = undefined;
+    });
+    return this._startPromise;
+  }
+
+  async stop(): Promise<void> {
+    const client = this._client;
+    this._client = undefined;
+    this._authority = undefined;
+    this._uriCache.clear();
+    delete process.env[TS_BRIDGE_AUTHORITY_ENV];
+    await this._configureBuiltinTsDedupPlugin(false, '');
+    if (client) {
+      try {
+        await client.stop();
+      } catch (err) {
+        this._output.appendLine(
+          `[ts-bridge] Error stopping language client: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  private async _configureBuiltinTsDedupPlugin(enabled: boolean, authority: string): Promise<void> {
+    const builtinTs = vscode.extensions.getExtension<BuiltinTypeScriptExtensionExports>(
+      'vscode.typescript-language-features',
+    );
+    if (!builtinTs) {
+      return;
+    }
+    try {
+      const exportsObj = builtinTs.isActive ? builtinTs.exports : await builtinTs.activate();
+      const api = exportsObj?.getAPI?.(0);
+      if (api && typeof api.configurePlugin === 'function') {
+        api.configurePlugin(TS_DEDUP_PLUGIN_NAME, { enabled, authority });
+        this._output.appendLine(
+          `[ts-bridge] Configured built-in TS dedup plugin (enabled=${enabled}, authority=${authority || 'none'})`,
+        );
+      }
+    } catch (err) {
+      this._output.appendLine(
+        `[ts-bridge] Could not configure built-in TS dedup plugin: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async _startInternal(authority: string): Promise<void> {
+    const tslsCliPath = require.resolve('typescript-language-server/lib/cli.mjs');
+    const tsserverPath = require.resolve('typescript/lib/tsserver.js');
+    const expectedAuthorityLower = authority.toLowerCase();
+
+    const isOurHostUri = (uri: vscode.Uri): boolean =>
+      uri.scheme === 'vscode-agent-host' && uri.authority.toLowerCase() === expectedAuthorityLower;
+
+    const serverOptions: ServerOptions = {
+      command: process.execPath,
+      args: [tslsCliPath, '--stdio'],
+      options: {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+        },
+      },
+    };
+
+    const documentSelector = SUPPORTED_LANGUAGES.map((language) => ({
+      scheme: 'vscode-agent-host',
+      language,
+    }));
+
+    const hasBuiltinTs = Boolean(
+      vscode.extensions.getExtension('vscode.typescript-language-features'),
+    );
+
+    const clientOptions: LanguageClientOptions = {
+      documentSelector,
+      outputChannel: this._output,
+      initializationOptions: {
+        tsserver: {
+          path: tsserverPath,
+        },
+        preferences: {
+          includeCompletionsForModuleExports: true,
+          includeCompletionsWithInsertText: true,
+        },
+      },
+      uriConverters: {
+        code2Protocol: (uri: vscode.Uri): string => {
+          if (isOurHostUri(uri)) {
+            const fsPath = path.resolve(uri.path);
+            this._uriCache.set(fsPath, uri);
+            return vscode.Uri.file(fsPath).toString();
+          }
+          return uri.toString();
+        },
+        protocol2Code: (value: string): vscode.Uri => {
+          const parsed = vscode.Uri.parse(value);
+          if (parsed.scheme === 'file') {
+            const fsPath = path.resolve(parsed.fsPath);
+            const cached = this._uriCache.get(fsPath);
+            if (cached) {
+              return cached;
+            }
+            return toAgentHostFileUri(fsPath, authority);
+          }
+          return parsed;
+        },
+      },
+      middleware: {
+        didOpen: (doc, next) => (isOurHostUri(doc.uri) ? next(doc) : Promise.resolve()),
+        didChange: (event, next) => (isOurHostUri(event.document.uri) ? next(event) : Promise.resolve()),
+        didClose: (doc, next) => {
+          if (!isOurHostUri(doc.uri)) {
+            return Promise.resolve();
+          }
+          return next(doc);
+        },
+        didSave: (doc, next) => (isOurHostUri(doc.uri) ? next(doc) : Promise.resolve()),
+        provideHover: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideDefinition: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideTypeDefinition: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideImplementation: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideReferences: (doc, pos, ctx, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, ctx, token) : undefined,
+        provideCompletionItem: (doc, pos, ctx, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, ctx, token) : undefined,
+        provideSignatureHelp: (doc, pos, ctx, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, ctx, token) : undefined,
+        provideDocumentSymbols: (doc, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+        provideFoldingRanges: (doc, ctx, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, ctx, token) : undefined,
+        provideDocumentFormattingEdits: (doc, opts, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, opts, token) : undefined,
+        provideDocumentRangeFormattingEdits: (doc, range, opts, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, range, opts, token) : undefined,
+        provideOnTypeFormattingEdits: (doc, pos, ch, opts, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, pos, ch, opts, token) : undefined,
+        provideSelectionRanges: (doc, positions, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, positions, token) : undefined,
+        provideLinkedEditingRange: (doc, pos, token, next) =>
+          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideDocumentHighlights: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideCodeActions: async (doc, range, ctx, token, next) => {
+          if (!isOurHostUri(doc.uri)) {
+            return undefined;
+          }
+          const result = await next(doc, range, ctx, token);
+          return rewriteCodeActionCommands(result);
+        },
+        provideRenameEdits: (doc, pos, newName, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, newName, token) : undefined,
+        prepareRename: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+      },
+    };
+
+    const client = new NamespacedCommandLanguageClient(
+      'antigravity-typescript-bridge',
+      'Antigravity TypeScript Bridge',
+      serverOptions,
+      clientOptions,
+    );
+
+    this._output.appendLine(
+      `[ts-bridge] Starting TypeScript LSP for authority=${authority} (tsserver=${tsserverPath})`,
+    );
+    // Expose authority via env before configuring built-in TS so both syntax
+    // and semantic tsserver processes suppress duplicate single-file results.
+    process.env[TS_BRIDGE_AUTHORITY_ENV] = authority;
+    await this._configureBuiltinTsDedupPlugin(true, authority);
+    await client.start();
+    if (this._disposed) {
+      await client.stop();
+      return;
+    }
+    this._client = client;
+    this._authority = authority;
+    this._output.appendLine(`[ts-bridge] TypeScript LSP ready for vscode-agent-host://${authority}`);
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    void this.stop();
+  }
+}

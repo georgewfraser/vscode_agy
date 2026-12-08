@@ -1,8 +1,8 @@
 {
   "name": "vscode-antigravity-agent",
   "displayName": "Antigravity Agent",
-  "description": "Enables Google Antigravity (`agy acp`) as a native chat session provider in VS Code Editor Chat.",
-  "version": "0.2.0",
+  "description": "Runs Google Antigravity (`agy acp`) inside VS Code's native Agent Host runtime for the Agents Window.",
+  "version": "0.3.0",
   "publisher": "local",
   "repository": {
     "type": "git",
@@ -15,42 +15,31 @@
     "Chat",
     "AI"
   ],
+  "capabilities": {
+    "agentsWindow": {
+      "supported": true
+    }
+  },
   "activationEvents": [
-    "onChatSession:antigravity"
+    "onStartupFinished"
   ],
   "enabledApiProposals": [
-    "chatSessionsProvider",
-    "chatProvider",
-    "chatParticipantAdditions",
-    "chatParticipantPrivate"
+    "remoteAgentHost"
   ],
   "main": "./out/extension.js",
-  "files": [
-    "out/*.js"
-  ],
   "contributes": {
-    "languageModelChatProviders": [
+    "typescriptServerPlugins": [
       {
-        "vendor": "antigravity",
-        "displayName": "Antigravity"
-      }
-    ],
-    "chatSessions": [
-      {
-        "type": "antigravity",
-        "name": "antigravity",
-        "displayName": "Antigravity",
-        "description": "Google Antigravity coding agent powered by agy acp",
-        "icon": "$(sparkle)",
-        "canDelegate": true,
-        "requiresCustomModels": true,
-        "capabilities": {
-          "supportsFileAttachments": true,
-          "supportsImageAttachments": true
-        }
+        "name": "antigravity-ts-dedup-plugin",
+        "enableForWorkspaceTypeScriptVersions": true
       }
     ],
     "commands": [
+      {
+        "command": "antigravity-agent.showStatus",
+        "title": "Show Status",
+        "category": "Antigravity Agent"
+      },
       {
         "command": "antigravity-agent.showLogs",
         "title": "Show Logs",
@@ -58,7 +47,12 @@
       },
       {
         "command": "antigravity-agent.restart",
-        "title": "Restart Backend",
+        "title": "Restart Agent Host",
+        "category": "Antigravity Agent"
+      },
+      {
+        "command": "antigravity-agent.openInEditor",
+        "title": "Open Local File/Folder in Editor",
         "category": "Antigravity Agent"
       }
     ],
@@ -74,34 +68,11 @@
           "scope": "application",
           "description": "Path to the Antigravity CLI (`agy`) executable. When null, auto-discovers `~/.gemini/bin/agy` and `PATH`."
         },
-        "antigravityAgent.defaultPermissions": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            null,
-            "request-review",
-            "auto",
-            "turbo"
-          ],
-          "default": null,
-          "description": "Default permission preset for new sessions (`request-review`, `auto`, or `turbo`). When null, inherits the default configured in Antigravity CLI (`~/.gemini/antigravity-cli/settings.json`)."
-        },
-        "antigravityAgent.defaultMode": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "enum": [
-            null,
-            "default",
-            "accept-edits",
-            "auto",
-            "plan"
-          ],
-          "default": null,
-          "description": "Override default Antigravity execution mode for new sessions. When null, inherits from Antigravity CLI (`~/.gemini/antigravity-cli/settings.json`)."
+        "antigravityAgent.port": {
+          "type": "number",
+          "default": 48732,
+          "scope": "application",
+          "description": "Loopback TCP port for the local Antigravity Agent Host WebSocket server (0 = ephemeral)."
         },
         "antigravityAgent.sandbox": {
           "type": "boolean",
@@ -112,15 +83,21 @@
           "type": "boolean",
           "default": false,
           "description": "Launch `agy acp` with `--dangerously-skip-permissions` to auto-approve all tool permission requests."
+        },
+        "antigravityAgent.typescriptIntelligence": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable semantic TypeScript/JavaScript IntelliSense (diagnostics, hover, Go to Definition, completions) for local `vscode-agent-host://` files in the Agents Window via a companion TypeScript LSP."
         }
       }
     }
   },
   "scripts": {
-    "compile": "tsc -p .",
+    "build:agent-host": "node scripts/build-agent-host.mjs",
+    "compile": "tsc -p . && npm run build:agent-host",
     "watch": "tsc -p . --watch",
+    "dev:agents": "npm run compile && code-insiders --agents --new-window --user-data-dir .vscode-dev/user-data --extensions-dir .vscode-dev/extensions --extensionDevelopmentPath=. --enable-proposed-api=local.vscode-antigravity-agent",
     "dev:insiders": "npm run compile && code-insiders --new-window --user-data-dir .vscode-dev/user-data --extensions-dir .vscode-dev/extensions --extensionDevelopmentPath=. --enable-proposed-api=local.vscode-antigravity-agent",
-    "dev:vscode": "npm run compile && code --new-window --user-data-dir .vscode-dev/user-data --extensions-dir .vscode-dev/extensions --extensionDevelopmentPath=. --enable-proposed-api=local.vscode-antigravity-agent",
     "install:insiders": "node scripts/install-vscode.mjs --insiders",
     "install:vscode": "node scripts/install-vscode.mjs",
     "package:vsix": "node scripts/install-vscode.mjs --package-only",
@@ -132,11 +109,24 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.0.0",
     "@types/vscode": "^1.104.0",
+    "@types/ws": "^8.18.2",
     "@vscode/test-cli": "^0.0.10",
     "@vscode/test-electron": "^2.5.2",
     "@vscode/vsce": "^4.1.1",
+    "@xterm/headless": "^6.0.0",
+    "detect-libc": "^2.1.2",
+    "esbuild": "^0.28.2",
     "jsonc-parser": "^3.3.1",
+    "minimist": "^1.2.8",
     "mocha": "^11.1.0",
-    "typescript": "^5.8.2"
+    "tar": "^8.1.5",
+    "ws": "^8.23.1",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
+  },
+  "dependencies": {
+    "typescript": "^5.9.3",
+    "typescript-language-server": "^6.1.0",
+    "vscode-languageclient": "^12.0.0"
   }
 }

@@ -1,0 +1,6 @@
+{
+  "name": "antigravity-ts-dedup-plugin",
+  "version": "0.1.0",
+  "description": "TypeScript Server plugin that suppresses built-in single-file fallback results for Antigravity vscode-agent-host:// documents handled by the semantic TypeScript bridge.",
+  "main": "index.js"
+}

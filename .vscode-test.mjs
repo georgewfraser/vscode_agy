@@ -8,6 +8,7 @@ export default defineConfig({
   files: 'out/test/**/*.test.js',
   ...(fromPath ? { useInstallation: { fromPath } } : { version: 'insiders' }),
   launchArgs: [
+    '--agents',
     '--enable-proposed-api=local.vscode-antigravity-agent',
   ],
 });

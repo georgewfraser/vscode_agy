@@ -1,524 +1,458 @@
-import * as assert from 'node:assert';
-import { spawn } from 'node:child_process';
-import * as http from 'node:http';
-import { PassThrough } from 'node:stream';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { AntigravityAcpClient, type AcpTransport } from '../acpClient';
-import {
-  CHAT_SESSION_TYPE,
-  TurnYieldController,
-  buildLanguageModelCatalog,
-  resolveAcpModeIdForTurn,
-  resolveConcreteModelId,
-  resolveDefaultChatMode,
-  resolveDefaultPermissionPreset,
-} from '../antigravityChat';
+import WebSocket from 'ws';
 import type { AntigravityExtensionApi } from '../extension';
-import {
-  VsCodeBrowserBridge,
-  getSharedBrowserPagesPromptContext,
-  isBridgedVsCodeToolName,
-  languageModelToolResultToMcpResult,
-  listIntegratedBrowserMcpTools,
-  sanitizeSchemaNode,
-} from '../vscodeBrowserBridge';
 
-function createMockTransport(): {
-  transport: AcpTransport;
-  sentLines: string[];
-  pushFromServer: (msg: Record<string, unknown>) => void;
-} {
-  const stdin = new PassThrough();
-  const stdout = new PassThrough();
-  const sentLines: string[] = [];
-  let buf = '';
-  stdin.setEncoding('utf-8');
-  stdin.on('data', (chunk: string) => {
-    buf += chunk;
-    const parts = buf.split('\n');
-    buf = parts.pop() ?? '';
-    for (const line of parts) {
-      if (line.trim()) {
-        sentLines.push(line.trim());
-      }
-    }
-  });
-  return {
-    transport: {
-      stdin,
-      stdout,
-      kill: () => true,
-      onExit: () => {},
-    },
-    sentLines,
-    pushFromServer: (msg) => {
-      stdout.write(JSON.stringify(msg) + '\n');
-    },
-  };
+function encodeBase64Url(str: string): string {
+  return Buffer.from(str, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
 }
 
-suite('Antigravity Chat Extension', () => {
-  test('AntigravityAcpClient handles JSON-RPC requests, notifications, and server requests', async () => {
-    const { transport, sentLines, pushFromServer } = createMockTransport();
-    const client = new AntigravityAcpClient(transport);
-    try {
-      const receivedUpdates: unknown[] = [];
-      client.onNotification('session/update', (p) => receivedUpdates.push(p));
-      client.onRequest('session/request_permission', async () => ({
-        result: { outcome: { outcome: 'selected', optionId: 'allow_once' } },
-      }));
-
-      const initPromise = client.request<{ protocolVersion: number }>('initialize', { protocolVersion: 1 });
-      await new Promise((r) => setTimeout(r, 10));
-      const req = JSON.parse(sentLines[0]);
-      assert.strictEqual(req.method, 'initialize');
-      pushFromServer({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } });
-      assert.strictEqual((await initPromise).protocolVersion, 1);
-
-      pushFromServer({
-        jsonrpc: '2.0',
-        method: 'session/update',
-        params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } } },
-      });
-      await new Promise((r) => setTimeout(r, 10));
-      assert.strictEqual(receivedUpdates.length, 1);
-
-      pushFromServer({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: {} });
-      await new Promise((r) => setTimeout(r, 10));
-      const permResp = JSON.parse(sentLines[sentLines.length - 1]);
-      assert.strictEqual(permResp.id, 99);
-      assert.deepStrictEqual(permResp.result, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
-    } finally {
-      client.dispose();
-    }
+function toAgentHostFileUri(fsPath: string, authority: string): vscode.Uri {
+  const meta = encodeBase64Url(JSON.stringify({ scheme: 'file' }));
+  return vscode.Uri.from({
+    scheme: 'vscode-agent-host',
+    authority,
+    path: fsPath.startsWith('/') ? fsPath : `/${fsPath}`,
+    query: `_ah=${meta}`,
   });
+}
 
-  test('buildLanguageModelCatalog groups model families with effort configurationSchema', () => {
-    const catalog = buildLanguageModelCatalog(
-      [
-        { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
-        { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
-        { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
-      ],
-      'gemini-4-neon-high',
-    );
+class SimpleAhpClient {
+  private _nextId = 1;
+  private readonly _pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  readonly notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
+  private readonly _listeners: Array<(method: string, params: Record<string, unknown>) => void> = [];
 
-    assert.strictEqual(catalog.length, 2);
-    const neon = catalog.find((m) => m.id === 'gemini-4-neon');
-    assert.ok(neon);
-    assert.strictEqual(neon.name, 'Gemini 4 Neon');
-    assert.strictEqual(neon.targetChatSessionType, CHAT_SESSION_TYPE);
-    assert.strictEqual(neon.isDefault, true);
-    assert.deepStrictEqual(neon.configurationSchema?.properties?.thinkingLevel?.enum, ['low', 'high']);
-    assert.strictEqual(neon.configurationSchema?.properties?.thinkingLevel?.default, 'high');
-
-    const resolved = resolveConcreteModelId('gemini-4-neon', 'low', catalog, 'gemini-4-neon-high');
-    assert.deepStrictEqual(resolved, {
-      baseModel: 'gemini-4-neon',
-      effort: 'low',
-      targetModelId: 'gemini-4-neon-low',
-    });
-  });
-
-  test('resolves permission presets and ACP modes from agy defaults and overrides', () => {
-    const allModes = [
-      { id: 'default', name: 'Default' },
-      { id: 'accept-edits', name: 'Accept edits' },
-      { id: 'auto', name: 'Auto' },
-      { id: 'plan', name: 'Plan' },
-    ];
-    const noAutoModes = allModes.filter((m) => m.id !== 'auto');
-
-    // Inherit from agy settings when VS Code settings are unset
-    assert.strictEqual(resolveDefaultPermissionPreset({}, {}, allModes), 'auto');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, {}, noAutoModes), 'request-review');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, { agentMode: '' }, allModes), 'request-review');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, { agentMode: 'default' }, allModes), 'request-review');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, { agentMode: 'auto' }, allModes), 'auto');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, { toolPermission: 'always-proceed' }, allModes), 'turbo');
-    assert.strictEqual(resolveDefaultPermissionPreset({}, { toolPermission: 'strict', agentMode: 'auto' }, allModes), 'request-review');
-    assert.strictEqual(resolveDefaultChatMode({}, { agentMode: 'plan' }), 'plan');
-    assert.strictEqual(resolveDefaultChatMode({}, {}), 'interactive');
-
-    // Explicit VS Code overrides take precedence
-    assert.strictEqual(resolveDefaultPermissionPreset({ defaultPermissions: 'request-review' }, { toolPermission: 'always-proceed' }, allModes), 'request-review');
-    assert.strictEqual(resolveDefaultPermissionPreset({ dangerouslySkipPermissions: true }, { toolPermission: 'strict' }, allModes), 'turbo');
-
-    // ACP mode mapping per preset
-    assert.strictEqual(resolveAcpModeIdForTurn('interactive', 'request-review', allModes), 'default');
-    assert.strictEqual(resolveAcpModeIdForTurn('interactive', 'auto', allModes), 'auto');
-    assert.strictEqual(resolveAcpModeIdForTurn('interactive', 'auto', noAutoModes), 'default');
-    assert.strictEqual(resolveAcpModeIdForTurn('interactive', 'turbo', allModes), 'accept-edits');
-    assert.strictEqual(resolveAcpModeIdForTurn('plan', 'auto', allModes), 'plan');
-    assert.strictEqual(resolveAcpModeIdForTurn('plan', 'turbo', allModes), 'plan');
-  });
-
-  test('TurnYieldController waits for in-flight tool calls before cancelling for steering', () => {
-    // 1. Immediate cancel when idle (no in-flight tool calls)
-    let yieldRequested = false;
-    let cancels = 0;
-    const idleCtrl = new TurnYieldController(() => yieldRequested, () => { cancels += 1; });
-    assert.strictEqual(idleCtrl.check(), false);
-    yieldRequested = true;
-    assert.strictEqual(idleCtrl.check(), true);
-    assert.strictEqual(cancels, 1);
-    // Idempotent once cancelled
-    assert.strictEqual(idleCtrl.check(), true);
-    assert.strictEqual(cancels, 1);
-
-    // 2. Waits until all parallel in-flight tool calls finish, then cancels immediately
-    let toolYield = false;
-    let toolCancels = 0;
-    const toolCtrl = new TurnYieldController(() => toolYield, () => { toolCancels += 1; });
-    toolCtrl.onToolCallStatus('t1', 'in_progress');
-    toolCtrl.onToolCallStatus('t2', 'pending');
-    toolYield = true;
-    assert.strictEqual(toolCtrl.check(), false);
-    assert.strictEqual(toolCancels, 0);
-
-    toolCtrl.onToolCallStatus('t1', 'completed');
-    assert.strictEqual(toolCancels, 0, 'Should still wait for t2');
-    toolCtrl.onToolCallStatus('t2', 'failed');
-    assert.strictEqual(toolCancels, 1, 'Should cancel immediately once last tool finishes');
-    assert.strictEqual(toolCtrl.cancelSent, true);
-
-    // 3. Does not cancel if steering was retracted before tool finished
-    let retractedYield = true;
-    let retractedCancels = 0;
-    const retractedCtrl = new TurnYieldController(() => retractedYield, () => { retractedCancels += 1; });
-    retractedCtrl.onToolCallStatus('t3', 'in_progress');
-    assert.strictEqual(retractedCtrl.check(), false);
-    retractedYield = false;
-    retractedCtrl.onToolCallStatus('t3', 'completed');
-    assert.strictEqual(retractedCancels, 0);
-    assert.strictEqual(retractedCtrl.cancelSent, false);
-  });
-
-  test('activates in VS Code Insiders and registers Antigravity chat session & commands', async function () {
-    this.timeout(30000);
-
-    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
-    assert.ok(ext, 'Extension local.vscode-antigravity-agent should be loaded');
-
-    const api = await ext.activate();
-    assert.ok(api?.backend, 'activate() should expose backend');
-    assert.ok(api?.controller, 'activate() should expose ChatSessionItemController');
-    assert.strictEqual(api.controller.id, CHAT_SESSION_TYPE);
-
-    const commands = await vscode.commands.getCommands(true);
-    assert.ok(commands.includes('antigravity-agent.showLogs'), 'showLogs command should be registered');
-    assert.ok(commands.includes('antigravity-agent.restart'), 'restart command should be registered');
-    const chatSessionCmd = commands.find((c) => c.includes('antigravity') && c.includes('Session'));
-    assert.ok(chatSessionCmd, `Expected a VS Code Chat session command for antigravity (found commands: ${commands.filter((c) => c.includes('antigravity')).join(', ')})`);
-
-    const models = await api.backend.ensureCatalog();
-    assert.ok(models.length > 0, 'Should expose at least one Antigravity model');
-    assert.ok(models.every((m) => m.targetChatSessionType === CHAT_SESSION_TYPE));
-
-    assert.ok(api.controller.getChatSessionInputState, 'Should register getChatSessionInputState');
-    const cts = new vscode.CancellationTokenSource();
-    try {
-      const inputState = await api.controller.getChatSessionInputState(undefined, { previousInputState: undefined }, cts.token);
-      const modeGroup = inputState.groups.find((g) => g.id === 'mode');
-      const permGroup = inputState.groups.find((g) => g.id === 'permissions');
-      assert.ok(modeGroup?.selected, 'Mode picker should have a selected default');
-      assert.ok(permGroup?.selected, 'Permissions picker should have a selected default');
-      assert.deepStrictEqual(
-        permGroup.items.map((i) => ({ id: i.id, name: i.name })),
-        [
-          { id: 'request-review', name: 'Request review' },
-          { id: 'auto', name: 'Auto' },
-          { id: 'turbo', name: 'Turbo' },
-        ],
-      );
-      assert.strictEqual(permGroup.kind, undefined, 'Permissions picker must render as standalone picker');
-    } finally {
-      cts.dispose();
-    }
-  });
-
-  test('drives a real VS Code Editor Chat session end-to-end via openNewSessionEditor.antigravity', async function () {
-    this.timeout(45000);
-
-    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
-    assert.ok(ext);
-    const api = await ext.activate();
-
-    // Verify VS Code's language model registry exposes Antigravity models
-    const lmModels = await vscode.lm.selectChatModels({ vendor: CHAT_SESSION_TYPE });
-    assert.ok(lmModels.length > 0, 'vscode.lm.selectChatModels should return Antigravity models');
-
-    // Verify saved session refresh works cleanly
-    const refreshCts = new vscode.CancellationTokenSource();
-    try {
-      await api.controller.refreshHandler(refreshCts.token);
-    } finally {
-      refreshCts.dispose();
-    }
-
-    const beforeIds = new Set<string>();
-    api.controller.items.forEach((item) => beforeIds.add(item.resource.toString()));
-
-    const turnDone = new Promise<{ sessionId: string; text: string; error?: string }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        sub.dispose();
-        reject(new Error('Timed out waiting for Antigravity Editor Chat turn to complete'));
-      }, 35000);
-      const sub = api.onDidCompleteTurn((evt) => {
-        clearTimeout(timer);
-        sub.dispose();
-        resolve(evt);
-      });
-    });
-
-    // Open a real Antigravity session in VS Code Editor Chat (same command as Command Palette),
-    // then submit a prompt through the active Chat widget so VS Code uses its selected Antigravity model.
-    await vscode.commands.executeCommand('workbench.action.chat.openNewSessionEditor.antigravity');
-    await new Promise((r) => setTimeout(r, 800));
-    await vscode.commands.executeCommand('workbench.action.chat.submit', {
-      inputValue: 'Reply with only the single word: PONG',
-    });
-
-    const completed = await turnDone;
-    assert.strictEqual(completed.error, undefined, `Turn failed: ${completed.error}`);
-    assert.ok(/pong/i.test(completed.text), `Expected PONG from Editor Chat turn, got: ${JSON.stringify(completed.text)}`);
-
-    let createdItem: vscode.ChatSessionItem | undefined;
-    api.controller.items.forEach((item) => {
-      if (!beforeIds.has(item.resource.toString())) {
-        createdItem = item;
+  constructor(private readonly _ws: WebSocket) {
+    this._ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      if (typeof msg.id === 'number' && !msg.method) {
+        const pending = this._pending.get(msg.id);
+        if (!pending) {
+          return;
+        }
+        this._pending.delete(msg.id);
+        if (msg.error) {
+          pending.reject(new Error(JSON.stringify(msg.error)));
+        } else {
+          pending.resolve(msg.result);
+        }
+      } else if (typeof msg.method === 'string') {
+        const params = (msg.params ?? {}) as Record<string, unknown>;
+        this.notifications.push({ method: msg.method, params });
+        for (const fn of this._listeners) {
+          fn(msg.method, params);
+        }
       }
     });
-    assert.ok(createdItem, 'Expected openNewSessionEditor.antigravity to keep the new ChatSessionItem in controller.items');
-    assert.strictEqual(createdItem.status, vscode.ChatSessionStatus.Completed);
-  });
+  }
 
-  test('streams a live turn from agy acp into ChatResponseStream', async function () {
-    this.timeout(45000);
-
-    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
-    assert.ok(ext);
-    const api = await ext.activate();
-
-    const sessionId = await api.backend.createSession();
-    assert.ok(sessionId, 'Should create an ACP session');
-
-    const markdownChunks: string[] = [];
-    const fakeStream = {
-      markdown: (value: string | vscode.MarkdownString) => {
-        markdownChunks.push(typeof value === 'string' ? value : value.value);
-      },
-      thinkingProgress: () => {},
-      push: () => {},
-      progress: () => {},
-      questionCarousel: async () => undefined,
-    } as unknown as vscode.ChatResponseStream;
-
-    const fakeRequest = {
-      prompt: 'Reply with only the single word: PONG',
-      command: undefined,
-      references: [],
-      toolReferences: [],
-      model: { id: api.backend.models[0]?.id ?? 'antigravity-default' },
-      modelConfiguration: undefined,
-    } as unknown as vscode.ChatRequest;
-
-    const cts = new vscode.CancellationTokenSource();
-    try {
-      await api.backend.sendTurn({
-        sessionId,
-        request: fakeRequest,
-        mode: 'interactive',
-        permissions: 'turbo',
-        stream: fakeStream,
-        token: cts.token,
-      });
-    } finally {
-      cts.dispose();
-    }
-
-    const fullText = markdownChunks.join('').trim();
-    assert.ok(/pong/i.test(fullText), `Expected PONG response from agy acp, got: ${JSON.stringify(fullText)}`);
-  });
-
-  test('VsCodeBrowserBridge and mcpBridge.js serve tools/list and tools/call over MCP stdio', async function () {
-    this.timeout(15000);
-
-    // Schema sanitization + result conversion checks
-    const sanitized = sanitizeSchemaNode(
-      {
-        anyOf: [{ type: 'null' }, { type: 'string' }],
-        description: 'Optional URL',
-      },
-      false,
-    );
-    assert.deepStrictEqual(sanitized, { type: 'string', description: 'Optional URL' });
-    assert.strictEqual(isBridgedVsCodeToolName('mcp_vscode_open_browser_page'), true);
-    assert.strictEqual(isBridgedVsCodeToolName('read_file'), false);
-
-    const imgBytes = new Uint8Array([1, 2, 3, 4]);
-    const mcpResult = languageModelToolResultToMcpResult(
-      new vscode.LanguageModelToolResult([
-        new vscode.LanguageModelTextPart('hello'),
-        vscode.LanguageModelDataPart.image(imgBytes, 'image/png'),
-      ]),
-    );
-    assert.deepStrictEqual(mcpResult, {
-      content: [
-        { type: 'text', text: 'hello' },
-        { type: 'image', data: Buffer.from(imgBytes).toString('base64'), mimeType: 'image/png' },
-      ],
+  static async connect(address: string, token?: string): Promise<SimpleAhpClient> {
+    const url = token ? `ws://${address}?tkn=${encodeURIComponent(token)}` : `ws://${address}`;
+    const ws = new WebSocket(url);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
     });
+    return new SimpleAhpClient(ws);
+  }
 
-    const receivedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
-    const bridge = new VsCodeBrowserBridge(
-      () => {},
-      () => [
-        {
-          name: 'open_browser_page',
-          description: 'Open page in VS Code Integrated Browser',
-          inputSchema: { type: 'object', properties: { url: { type: 'string' } } },
-        },
-      ],
-      async (name, args) => {
-        receivedCalls.push({ name, args });
-        return { content: [{ type: 'text', text: `Opened ${String(args.url ?? '')}` }] };
-      },
-    );
+  onNotification(fn: (method: string, params: Record<string, unknown>) => void): void {
+    this._listeners.push(fn);
+  }
 
-    await bridge.start();
-    const spec = bridge.createMcpServerSpec('test-session-key');
-    assert.ok(spec, 'Should create MCP server spec after start()');
+  request<T = Record<string, unknown>>(method: string, params?: unknown): Promise<T> {
+    const id = this._nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this._pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this._ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
 
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const entry of spec.env) {
-      env[entry.name] = entry.value;
+  close(): void {
+    this._ws.close();
+  }
+}
+
+async function waitFor<T>(
+  check: () => Promise<T | undefined> | T | undefined,
+  timeoutMs = 15_000,
+  intervalMs = 200,
+): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value !== undefined) {
+      return value;
     }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return undefined;
+}
 
-    const child = spawn(spec.command, spec.args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+suite('Antigravity Agents Window (Option B)', function () {
+  this.timeout(90_000);
+
+  let api: AntigravityExtensionApi;
+
+  suiteSetup(async () => {
+    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
+    assert.ok(ext, 'Extension local.vscode-antigravity-agent should be loaded in Agents Window');
+    api = await ext.activate();
+    const status = await api.waitForReady();
+    assert.equal(status.running, true, 'Antigravity Agent Host server should be running');
+    assert.ok(status.address, 'Expected server address');
+    assert.ok(status.authority, 'Expected server authority');
+  });
+
+  test('activates in Agents Window and exposes Antigravity models & worktree/mode/approval config over AHP 1.1.0', async () => {
+    const status = api.getStatus();
+    const client = await SimpleAhpClient.connect(status.address!, status.connectionToken);
     try {
-      const responses = new Map<number, Record<string, unknown>>();
-      const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
-      let buf = '';
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk: string) => {
-        buf += chunk;
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.trim()) {
-            continue;
-          }
-          const msg = JSON.parse(line) as Record<string, unknown>;
-          if (typeof msg.id === 'number') {
-            const waiter = waiters.get(msg.id);
-            if (waiter) {
-              waiters.delete(msg.id);
-              waiter(msg);
-            } else {
-              responses.set(msg.id, msg);
-            }
-          }
+      const init = await client.request<{ protocolVersion: string }>('initialize', {
+        protocolVersions: ['1.1.0', '1.0.0', '0.10.0', '0.9.0'],
+        clientId: 'stage1-test-client',
+      });
+      assert.equal(init.protocolVersion, '1.1.0');
+
+      const agents = await waitFor(async () => {
+        const snap = await client.request<{ snapshot?: { state?: { agents?: Array<Record<string, unknown>> } } }>(
+          'subscribe',
+          { channel: 'ahp-root:/' },
+        );
+        const list = snap?.snapshot?.state?.agents ?? [];
+        const agy = list.find((a) => a.provider === 'antigravity');
+        const models = (agy?.models as Array<Record<string, unknown>> | undefined) ?? [];
+        if (models.length > 0 && models.some((m) => m.id !== 'antigravity-default')) {
+          return { agy, models };
+        }
+        return undefined;
+      }, 20_000, 500);
+
+      assert.ok(agents, 'Expected discovered Antigravity models on ahp-root:/');
+      assert.equal(agents.agy?.displayName, 'Antigravity');
+      assert.ok(agents.models.length >= 1);
+
+      const cfg = await client.request<{
+        schema?: { properties?: Record<string, unknown> };
+        values?: Record<string, unknown>;
+      }>('resolveSessionConfig', {
+        provider: 'antigravity',
+        workingDirectory: vscode.Uri.file(process.cwd()).toString(),
+      });
+      const propKeys = Object.keys(cfg?.schema?.properties ?? {});
+      assert.ok(propKeys.includes('mode'), `Expected mode in config schema: ${propKeys.join(', ')}`);
+      assert.ok(propKeys.includes('autoApprove'), `Expected autoApprove in config schema: ${propKeys.join(', ')}`);
+      assert.ok(propKeys.includes('isolation'), `Expected isolation in config schema: ${propKeys.join(', ')}`);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('streams a live agy acp turn through VS Code AgentService over AHP', async () => {
+    const status = api.getStatus();
+    const client = await SimpleAhpClient.connect(status.address!, status.connectionToken);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stage1-turn-'));
+    try {
+      await client.request('initialize', {
+        protocolVersions: ['1.1.0', '1.0.0', '0.10.0', '0.9.0'],
+        clientId: 'stage1-turn-client',
+      });
+
+      const sessionUri = `ahp-session:/stage1-${Date.now()}`;
+      await client.request('createSession', {
+        channel: sessionUri,
+        provider: 'antigravity',
+        workingDirectories: [vscode.Uri.file(tmpDir).toString()],
+        config: { mode: 'interactive', autoApprove: 'autoApprove', isolation: 'folder' },
+      });
+
+      const sessionSnap = await client.request<{
+        snapshot?: { state?: { defaultChat?: string; chats?: Array<{ resource?: string }> } };
+      }>('subscribe', { channel: sessionUri });
+      const chatUri =
+        sessionSnap?.snapshot?.state?.defaultChat ??
+        sessionSnap?.snapshot?.state?.chats?.[0]?.resource;
+      assert.ok(chatUri, `Expected chat URI for session ${sessionUri}, got ${JSON.stringify(sessionSnap)}`);
+
+      await client.request('subscribe', { channel: chatUri });
+
+      let streamedText = '';
+      let turnDone = false;
+      let turnError: string | undefined;
+
+      client.onNotification((method, params) => {
+        if (method !== 'action') {
+          return;
+        }
+        const action = params.action as Record<string, unknown> | undefined;
+        if (!action) {
+          return;
+        }
+        if (action.type === 'chat/delta' && typeof action.content === 'string') {
+          streamedText += action.content;
+        } else if (action.type === 'chat/turnComplete') {
+          turnDone = true;
+        } else if (action.type === 'chat/error') {
+          turnError = JSON.stringify(action.part ?? action);
+          turnDone = true;
         }
       });
 
-      const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
-        new Promise<Record<string, unknown>>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error(`Timed out waiting for MCP ${method}`)), 5000);
-          waiters.set(id, (msg) => {
-            clearTimeout(timer);
-            resolve(msg);
-          });
-          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-        });
+      const turnId = `turn-${Date.now()}`;
+      await client.request('dispatchAction', {
+        channel: chatUri,
+        clientSeq: 1,
+        action: {
+          type: 'chat/turnStarted',
+          turnId,
+          startedAt: new Date().toISOString(),
+          message: {
+            origin: { kind: 'user' },
+            text: 'Reply with only the single word: PONG',
+          },
+        },
+      });
 
-      const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
-      assert.ok((init.result as Record<string, unknown>)?.capabilities);
-
-      const listed = await rpc(2, 'tools/list', {});
-      const tools = ((listed.result as Record<string, unknown>)?.tools ?? []) as Array<{ name: string }>;
-      assert.deepStrictEqual(tools.map((t) => t.name), ['open_browser_page']);
-
-      const called = await rpc(3, 'tools/call', { name: 'open_browser_page', arguments: { url: 'http://127.0.0.1:9999/' } });
-      assert.deepStrictEqual(receivedCalls, [{ name: 'open_browser_page', args: { url: 'http://127.0.0.1:9999/' } }]);
-      const content = ((called.result as Record<string, unknown>)?.content ?? []) as Array<{ type: string; text: string }>;
-      assert.strictEqual(content[0]?.text, 'Opened http://127.0.0.1:9999/');
+      const finished = await waitFor(() => (turnDone ? true : undefined), 45_000, 250);
+      assert.ok(finished, 'Timed out waiting for chat/turnComplete');
+      assert.equal(turnError, undefined, `Turn errored: ${turnError}`);
+      assert.match(streamedText, /PONG/i, `Expected PONG in streamed response, got: ${JSON.stringify(streamedText)}`);
     } finally {
-      child.kill();
-      bridge.dispose();
+      client.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  test('opens a page in VS Code Integrated Browser from agy acp and exposes shared page context', async function () {
-    this.timeout(60000);
+  test('provides full semantic TypeScript IntelliSense on vscode-agent-host:// files in Agents Window without conflicting with built-in TypeScript (Stage 2)', async () => {
+    const status = api.getStatus();
+    assert.equal(api.tsBridge.isRunning, true, 'Expected companion TypeScript LSP bridge to be running');
 
-    const ext = vscode.extensions.getExtension<AntigravityExtensionApi>('local.vscode-antigravity-agent');
-    assert.ok(ext);
-    const api = await ext.activate();
+    // Regression check: built-in vscode.typescript-language-features MUST activate cleanly
+    // without failing on `_typescript.configurePlugin` command collision.
+    const builtinTs = vscode.extensions.getExtension('vscode.typescript-language-features');
+    assert.ok(builtinTs, 'Expected built-in vscode.typescript-language-features extension');
+    await builtinTs.activate();
+    assert.equal(builtinTs.isActive, true, 'Built-in vscode.typescript-language-features should activate without command collision');
 
-    // Verify VS Code Insiders exposes the Integrated Browser tools via vscode.lm.tools
-    const browserTools = listIntegratedBrowserMcpTools();
-    const toolNames = new Set(browserTools.map((t) => t.name));
-    assert.ok(toolNames.has('open_browser_page'), `Expected open_browser_page in vscode.lm.tools (found: ${[...toolNames].join(', ')})`);
-    assert.ok(toolNames.has('list_browser_pages'), `Expected list_browser_pages in vscode.lm.tools (found: ${[...toolNames].join(', ')})`);
-
-    // Serve a deterministic local test page
-    const testServer = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end('<!doctype html><html><head><title>Antigravity Browser Test</title></head><body><h1>INTEGRATED_BROWSER_OK_42</h1></body></html>');
-    });
-    await new Promise<void>((resolve) => testServer.listen(0, '127.0.0.1', resolve));
-    const addr = testServer.address();
-    const port = typeof addr === 'object' && addr ? addr.port : 0;
-    const testUrl = `http://127.0.0.1:${port}/`;
-
-    const cts = new vscode.CancellationTokenSource();
+    const tmpProject = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stage2-ts-'));
     try {
-      const sessionId = await api.backend.createSession();
-      const markdownChunks: string[] = [];
-      const fakeStream = {
-        markdown: (value: string | vscode.MarkdownString) => {
-          markdownChunks.push(typeof value === 'string' ? value : value.value);
-        },
-        thinkingProgress: () => {},
-        push: () => {},
-        progress: () => {},
-        questionCarousel: async () => undefined,
-      } as unknown as vscode.ChatResponseStream;
-
-      const fakeRequest = {
-        prompt: `Use the mcp_vscode_open_browser_page tool to open ${testUrl} in VS Code's built-in Integrated Browser, then reply with ONLY the heading text from the page.`,
-        command: undefined,
-        references: [],
-        toolReferences: [],
-        model: { id: api.backend.models[0]?.id ?? 'antigravity-default' },
-        modelConfiguration: undefined,
-      } as unknown as vscode.ChatRequest;
-
-      await api.backend.sendTurn({
-        sessionId,
-        request: fakeRequest,
-        mode: 'interactive',
-        permissions: 'turbo',
-        stream: fakeStream,
-        token: cts.token,
-      });
-
-      const fullText = markdownChunks.join('').trim();
-      assert.ok(
-        /INTEGRATED_BROWSER_OK_42/.test(fullText),
-        `Expected agy to read heading from VS Code Integrated Browser, got: ${JSON.stringify(fullText)}`,
+      fs.writeFileSync(
+        path.join(tmpProject, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'NodeNext',
+            moduleResolution: 'NodeNext',
+            strict: true,
+            noEmit: true,
+          },
+        }),
+      );
+      const helperPath = path.join(tmpProject, 'helper.ts');
+      fs.writeFileSync(
+        helperPath,
+        [
+          'export interface UserProfile {',
+          '  readonly displayName: string;',
+          "  readonly role: 'admin' | 'member';",
+          '}',
+          '',
+          'export function greetUser(name: string): UserProfile {',
+          "  return { displayName: `Hello, ${name}`, role: 'admin' };",
+          '}',
+          '',
+        ].join('\n'),
+      );
+      const mainPath = path.join(tmpProject, 'main.ts');
+      fs.writeFileSync(
+        mainPath,
+        [
+          "import { greetUser } from './helper.js';",
+          'function formatLocal(input: string): string { return input.trim(); }',
+          'const profile = greetUser(123);',
+          'const label: string = formatLocal(profile.);',
+          '',
+        ].join('\n'),
       );
 
-      // Verify Share with Agent / list_browser_pages context now includes the shared page
-      const sharedContext = await getSharedBrowserPagesPromptContext(cts.token);
+      // Mount the remote folder in the Agents Window workspace just like selecting a folder does.
+      const remoteFolderUri = toAgentHostFileUri(tmpProject, status.authority!);
+      const existingCount = vscode.workspace.workspaceFolders?.length ?? 0;
+      vscode.workspace.updateWorkspaceFolders(existingCount, 0, { uri: remoteFolderUri, name: 'agy-stage2-ts' });
+
+      const remoteMainUri = toAgentHostFileUri(mainPath, status.authority!);
+      const doc = await waitFor(async () => {
+        try {
+          return await vscode.workspace.openTextDocument(remoteMainUri);
+        } catch {
+          return undefined;
+        }
+      }, 20_000, 500);
+
+      assert.ok(doc, `Expected Agents Window to open ${remoteMainUri.toString()}`);
+      assert.equal(doc.uri.scheme, 'vscode-agent-host');
+      assert.equal(doc.languageId, 'typescript');
+      const editor = await vscode.window.showTextDocument(doc);
+
+      // 1. Semantic type diagnostic (TS2345: number is not assignable to string)
+      const semanticDiag = await waitFor(() => {
+        const diags = vscode.languages.getDiagnostics(doc.uri);
+        return diags.find((d) => /not assignable to parameter of type 'string'|2345/i.test(`${d.code ?? ''} ${d.message}`));
+      }, 20_000, 300);
       assert.ok(
-        sharedContext && sharedContext.includes('Antigravity Browser Test'),
-        `Expected shared browser page context to include opened page, got: ${JSON.stringify(sharedContext)}`,
+        semanticDiag,
+        `Expected TS2345 semantic diagnostic on vscode-agent-host:// file, got: ${JSON.stringify(vscode.languages.getDiagnostics(doc.uri).map((d) => ({ code: d.code, msg: d.message })))}`,
+      );
+
+      // 2. Hover type info across files (`greetUser` on line 2) — MUST return a single hover (no duplicate!)
+      const crossFileHovers = await waitFor(async () => {
+        const hovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+          'vscode.executeHoverProvider',
+          doc.uri,
+          new vscode.Position(2, 18),
+        );
+        const text = (hovers ?? [])
+          .flatMap((h) => h.contents)
+          .map((c) => (typeof c === 'string' ? c : 'value' in c ? c.value : ''))
+          .join('\n');
+        return /greetUser.*UserProfile/s.test(text) ? hovers : undefined;
+      }, 10_000, 300);
+      assert.ok(crossFileHovers, 'Expected cross-file hover signature mentioning greetUser and UserProfile');
+      assert.equal(
+        crossFileHovers.length,
+        1,
+        `Expected exactly 1 hover for cross-file symbol greetUser, got ${crossFileHovers.length}: ${JSON.stringify(crossFileHovers)}`,
+      );
+
+      // 2b. Hover on same-file symbol (`formatLocal` on line 1) — MUST return a single hover (no duplicate from built-in TS!)
+      const sameFileHovers = await waitFor(async () => {
+        const hovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+          'vscode.executeHoverProvider',
+          doc.uri,
+          new vscode.Position(1, 12),
+        );
+        return hovers && hovers.length > 0 ? hovers : undefined;
+      }, 10_000, 300);
+      assert.ok(sameFileHovers, 'Expected hover for same-file function formatLocal');
+      assert.equal(
+        sameFileHovers.length,
+        1,
+        `Expected exactly 1 hover for same-file symbol formatLocal (no duplicate hover!), got ${sameFileHovers.length}: ${JSON.stringify(sameFileHovers)}`,
+      );
+
+      // 3. Cross-file Go to Definition returning a single vscode-agent-host:// URI for helper.ts
+      const targetDefUri = await waitFor(async () => {
+        const defs = await vscode.commands.executeCommand<Array<vscode.Location | vscode.LocationLink>>(
+          'vscode.executeDefinitionProvider',
+          doc.uri,
+          new vscode.Position(2, 18),
+        );
+        for (const def of defs ?? []) {
+          const uri = 'targetUri' in def ? def.targetUri : def.uri;
+          if (uri.scheme === 'vscode-agent-host' && uri.path.endsWith('/helper.ts')) {
+            return { uri, count: defs?.length ?? 0 };
+          }
+        }
+        return undefined;
+      }, 10_000, 300);
+      assert.ok(targetDefUri, 'Expected Go to Definition to jump to helper.ts over vscode-agent-host://');
+      assert.equal(targetDefUri.count, 1, `Expected 1 definition for greetUser, got ${targetDefUri.count}`);
+      assert.equal(targetDefUri.uri.authority.toLowerCase(), status.authority!.toLowerCase());
+      const helperDoc = await vscode.workspace.openTextDocument(targetDefUri.uri);
+      assert.match(helperDoc.getText(), /export function greetUser/);
+
+      // 4. Cross-file member completions (`profile.` on line 3 col 42) without duplicate entries
+      const completionLabels = await waitFor(async () => {
+        const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+          'vscode.executeCompletionItemProvider',
+          doc.uri,
+          new vscode.Position(3, 42),
+        );
+        const labels = (list?.items ?? []).map((item) =>
+          typeof item.label === 'string' ? item.label : item.label.label,
+        );
+        return labels.includes('displayName') && labels.includes('role') ? labels : undefined;
+      }, 10_000, 300);
+      assert.ok(completionLabels, 'Expected cross-file member completions displayName and role from UserProfile');
+      assert.equal(
+        completionLabels.filter((l) => l === 'displayName').length,
+        1,
+        `Expected displayName completion once without duplicates, got labels: ${JSON.stringify(completionLabels)}`,
+      );
+
+      // 5. Live in-memory edit clears the TS2345 diagnostic without saving to disk
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        doc.uri,
+        new vscode.Range(new vscode.Position(2, 0), new vscode.Position(4, 0)),
+        "const profile = greetUser('Antigravity');\nconst label: string = formatLocal(profile.displayName);\nconsole.log(label);\n",
+      );
+      const applied = await vscode.workspace.applyEdit(edit);
+      assert.equal(applied, true, 'Expected WorkspaceEdit to apply cleanly');
+      const cleared = await waitFor(() => {
+        const diags = vscode.languages.getDiagnostics(doc.uri);
+        const stillHas2345 = diags.some((d) => /not assignable to parameter of type 'string'|2345/i.test(`${d.code ?? ''} ${d.message}`));
+        return !stillHas2345 ? true : undefined;
+      }, 15_000, 300);
+      assert.ok(cleared, 'Expected TS2345 diagnostic to clear after live in-memory edit');
+
+      // 6. Regular file:// documents MUST still work via built-in vscode.typescript-language-features
+      const localHelperDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(helperPath));
+      const localHovers = await waitFor(async () => {
+        const hovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+          'vscode.executeHoverProvider',
+          localHelperDoc.uri,
+          new vscode.Position(5, 18),
+        );
+        return hovers && hovers.length > 0 ? hovers : undefined;
+      }, 15_000, 300);
+      assert.ok(localHovers && localHovers.length === 1, `Expected built-in TS to still provide 1 hover for file:// docs, got ${localHovers?.length ?? 0}`);
+
+      // 7. Re-verify hover & definition on vscode-agent-host:// AFTER built-in tsserver is confirmed warm & responding!
+      const warmSameFileHovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+        'vscode.executeHoverProvider',
+        doc.uri,
+        new vscode.Position(1, 12),
+      );
+      assert.equal(
+        warmSameFileHovers?.length,
+        1,
+        `Expected exactly 1 hover on formatLocal after built-in tsserver warmed up, got ${warmSameFileHovers?.length}: ${JSON.stringify(warmSameFileHovers)}`,
+      );
+      const warmCrossFileHovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+        'vscode.executeHoverProvider',
+        doc.uri,
+        new vscode.Position(2, 18),
+      );
+      assert.equal(
+        warmCrossFileHovers?.length,
+        1,
+        `Expected exactly 1 hover on greetUser after built-in tsserver warmed up, got ${warmCrossFileHovers?.length}: ${JSON.stringify(warmCrossFileHovers)}`,
+      );
+      const warmSameFileDefs = await vscode.commands.executeCommand<Array<vscode.Location | vscode.LocationLink>>(
+        'vscode.executeDefinitionProvider',
+        doc.uri,
+        new vscode.Position(3, 25),
+      );
+      assert.equal(
+        warmSameFileDefs?.length,
+        1,
+        `Expected exactly 1 same-file definition on formatLocal after built-in tsserver warmed up, got ${warmSameFileDefs?.length}`,
+      );
+
+      console.log(
+        `[Stage 2 TS verified] diag="${semanticDiag.message}", crossHovers=${warmCrossFileHovers?.length}, sameHovers=${warmSameFileHovers?.length}, sameDefs=${warmSameFileDefs?.length}, def=${targetDefUri.uri.toString()}, localFileHovers=${localHovers.length}, liveEditCleared=true`,
       );
     } finally {
-      cts.dispose();
-      testServer.close();
+      fs.rmSync(tmpProject, { recursive: true, force: true });
     }
   });
 });

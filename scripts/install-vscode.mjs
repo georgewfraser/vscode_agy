@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ try {
 	if (values.help) {
 		console.log('Usage: npm run install:insiders [-- --package-only] | npm run install:vscode [-- --insiders]');
 		console.log('Packages and installs the extension, then persistently enables its proposed APIs.');
-		console.log('Fully quit and reopen VS Code afterward, then run "Chat: New Antigravity Session".');
+		console.log('Fully quit and reopen VS Code Insiders afterward, then open the Agents Window and pick the Antigravity environment.');
 	} else {
 		const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 		const extensionId = `${manifest.publisher}.${manifest.name}`;
@@ -65,11 +65,12 @@ try {
 			updated = enableProposedApi(original, extensionId);
 		}
 
+		rmSync(join(root, 'out'), { recursive: true, force: true });
 		run(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '-p', root]);
+		run(process.execPath, [join(root, 'scripts/build-agent-host.mjs')]);
 		run(process.execPath, [
 			join(root, 'node_modules/@vscode/vsce/vsce'),
 			'package',
-			'--no-dependencies',
 			'--allow-missing-repository',
 			'--skip-license',
 			'--no-rewrite-relative-links',
@@ -81,7 +82,7 @@ try {
 			run(cli, ['--install-extension', vsix, '--force']);
 			writeRuntimeArguments(argvPath, original, updated);
 			console.log(`Proposed APIs enabled for ${extensionId} in ${argvPath}.`);
-			console.log('Fully quit VS Code and reopen it, then run "Chat: New Antigravity Session".');
+			console.log('Fully quit VS Code Insiders and reopen it, then open the Agents Window and select the Antigravity environment.');
 		}
 	}
 } catch (error) {
