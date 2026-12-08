@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import Module from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -24,16 +26,41 @@ const serverEntryPoint = path.join(
 // Provide a minimal mock for `vscode` so we can exercise the compiled `out/agentHostManager.js`
 // directly against the real bundled `antigravityAgentHostServerMain.js` under Node.
 let configuredPort = 0;
+let mockExtensions = new Set(['vscode.typescript-language-features']);
+let mockTsConfig = { unified: undefined, legacy: undefined };
 const registeredHosts = [];
 const mockVscode = {
+  extensions: {
+    getExtension(id) {
+      return mockExtensions.has(id) ? { id, isActive: false } : undefined;
+    },
+  },
   workspace: {
     getConfiguration(section) {
-      assert.equal(section, 'antigravityAgent');
+      if (section === 'antigravityAgent') {
+        return {
+          get(key, defaultValue) {
+            if (key === 'port') return configuredPort;
+            return defaultValue;
+          },
+        };
+      }
+      if (section === 'js/ts' || section === 'typescript') {
+        const val = section === 'js/ts' ? mockTsConfig.unified : mockTsConfig.legacy;
+        return {
+          inspect(key) {
+            if (key !== 'experimental.useTsgo' || val === undefined) return undefined;
+            return { globalValue: val };
+          },
+          get(key, defaultValue) {
+            if (key === 'experimental.useTsgo' && val !== undefined) return val;
+            return defaultValue;
+          },
+        };
+      }
       return {
-        get(key, defaultValue) {
-          if (key === 'port') return configuredPort;
-          return defaultValue;
-        },
+        inspect() { return undefined; },
+        get(_key, defaultValue) { return defaultValue; },
       };
     },
   },
@@ -55,6 +82,12 @@ Module._load = function (request, parent, isMain) {
   if (request === 'vscode') {
     return mockVscode;
   }
+  if (request === 'vscode-languageclient/node') {
+    return {
+      ExecuteCommandRequest: { type: { method: 'workspace/executeCommand' } },
+      LanguageClient: class {},
+    };
+  }
   return origLoad.call(this, request, parent, isMain);
 };
 
@@ -66,6 +99,9 @@ const {
   isPidAlive,
   waitForPidExit,
 } = require(path.join(repoRoot, 'out', 'agentHostManager.js'));
+const { isTsgoActive, isBuiltinTsServerActive } = require(
+  path.join(repoRoot, 'out', 'typescriptBridge.js'),
+);
 
 function createMockContext(globalStorageDir) {
   return {
@@ -281,4 +317,226 @@ test('replaces an outdated running server when server-state.json matches an olde
     }
     fs.rmSync(tmpStorage, { recursive: true, force: true });
   }
+});
+
+test('startup migration promotes legacy external Antigravity sessions to first-class vscode sessions', async () => {
+  const tmpStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-promote-ext-'));
+  configuredPort = await getFreePort();
+  const mgr1 = new AntigravityAgentHostManager(createMockContext(tmpStorage), createMockOutput([]));
+  const mgr2 = new AntigravityAgentHostManager(createMockContext(tmpStorage), createMockOutput([]));
+
+  try {
+    // First boot creates the real agent-host.db schema cleanly.
+    const first = await mgr1.start();
+    assert.equal(first.running, true);
+    const firstPid = first.pid;
+    mgr1.dispose();
+    assert.equal(await waitForPidExit(firstPid, 5_000), true);
+
+    const dbPath = path.join(tmpStorage, 'agent-host-data', 'User', 'globalStorage', 'agent-host.db');
+    assert.equal(fs.existsSync(dbPath), true, `Expected agent-host.db at ${dbPath}`);
+
+    const legacyId = 'legacy-ext-session-0001';
+    const legacyUri = `antigravity:/${legacyId}`;
+    const explicitUri = 'ahp-session:/explicit-agents-window-0002';
+    const now = Date.now();
+    const legacyPayload = JSON.stringify({
+      data: {
+        _meta: { 'vscode.session.initiator': { name: 'antigravity' } },
+        chats: [
+          {
+            archived: false,
+            interactivity: 'full',
+            kind: 'default',
+            order: 0,
+            summary: 'Old CLI Session',
+            titleSource: 'auto',
+            uri: 'ahp-chat://default/bGVnYWN5',
+          },
+        ],
+        isArchived: false,
+        isChatBacking: false,
+        isRead: true,
+        modifiedTime: now,
+        summary: 'Old CLI Session',
+        titleSource: 'auto',
+        workingDirectories: ['file:///tmp'],
+      },
+      payloadVersion: 2,
+    });
+    const explicitPayload = JSON.stringify({
+      data: {
+        _meta: { 'vscode.session.initiator': { name: 'vscode-agents-window', title: 'VS Code Agents Window' } },
+        chats: [
+          {
+            archived: false,
+            interactivity: 'full',
+            kind: 'default',
+            order: 0,
+            summary: 'VS Code Created Session',
+            titleSource: 'auto',
+            uri: 'ahp-chat://default/ZXhwbGljaXQ',
+          },
+        ],
+        isArchived: false,
+        isChatBacking: false,
+        isRead: true,
+        modifiedTime: now,
+        summary: 'VS Code Created Session',
+        titleSource: 'auto',
+        workingDirectories: ['file:///tmp'],
+      },
+      payloadVersion: 2,
+    });
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(
+        `INSERT OR REPLACE INTO sessions_v2
+          (session_uri, provider, start_time, external, registration_source, session_generation, source_revision, payload_version, payload_hash, verified, payload, is_chat_backing, modified_time)
+          VALUES (?, 'antigravity', ?, 1, 'discovery', 'gen-1', 1, 2, ?, 1, ?, 0, ?)`,
+      ).run(
+        legacyUri,
+        now,
+        crypto.createHash('sha256').update(legacyPayload, 'utf8').digest('hex'),
+        legacyPayload,
+        now,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO sessions_v2
+          (session_uri, provider, start_time, external, registration_source, session_generation, source_revision, payload_version, payload_hash, verified, payload, is_chat_backing, modified_time)
+          VALUES (?, 'antigravity', ?, 0, 'explicit', 'gen-2', 1, 2, ?, 1, ?, 0, ?)`,
+      ).run(
+        explicitUri,
+        now,
+        crypto.createHash('sha256').update(explicitPayload, 'utf8').digest('hex'),
+        explicitPayload,
+        now,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO sessions
+          (session_uri, provider, start_time, external, registration_source, modified_time)
+          VALUES (?, 'antigravity', ?, 1, 'discovery', ?)`,
+      ).run(legacyUri, now, now);
+      db.prepare(
+        `INSERT OR REPLACE INTO session_state_values (session_uri, key, value, revision)
+          VALUES (?, 'vscode.session.initiator', '{"name":"antigravity"}', 1)`,
+      ).run(legacyUri);
+      db.prepare(
+        `INSERT OR REPLACE INTO session_state_values (session_uri, key, value, revision)
+          VALUES (?, 'vscode.session.initiator', '{"name":"vscode-agents-window","title":"VS Code Agents Window"}', 1)`,
+      ).run(explicitUri);
+      db.prepare(`INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)`).run(
+        `sessionStateLegacyMirror:${legacyUri}`,
+        JSON.stringify({
+          v: 2,
+          entries: {
+            '["value","vscode.session.initiator"]': '{"name":"antigravity"}',
+            '["value","isArchived"]': 'true',
+          },
+        }),
+      );
+      db.prepare(`INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)`).run(
+        `sessionsV2Excluded:antigravity:antigravity:/old-stale-0003`,
+        JSON.stringify({ reason: 'staleExternal', fingerprint: '1234' }),
+      );
+    } finally {
+      db.close();
+    }
+
+    // Second boot must run promoteExternalAntigravitySessions() cleanly before AgentService initializes.
+    const second = await mgr2.start();
+    assert.equal(second.running, true);
+    const secondPid = second.pid;
+    mgr2.dispose();
+    assert.equal(await waitForPidExit(secondPid, 5_000), true);
+
+    const checkDb = new DatabaseSync(dbPath);
+    try {
+      const v2Legacy = checkDb
+        .prepare(`SELECT external, registration_source, payload, payload_hash FROM sessions_v2 WHERE session_uri = ?`)
+        .get(legacyUri);
+      assert.equal(v2Legacy.external, 0);
+      assert.equal(v2Legacy.registration_source, 'restore');
+      assert.equal(
+        crypto.createHash('sha256').update(v2Legacy.payload, 'utf8').digest('hex'),
+        v2Legacy.payload_hash,
+        'Re-encoded payload_hash must match payload sha256',
+      );
+      const parsedLegacy = JSON.parse(v2Legacy.payload);
+      assert.deepEqual(parsedLegacy.data._meta['vscode.session.initiator'], { name: 'vscode' });
+      assert.equal(parsedLegacy.data.isRead, true);
+
+      const v2Explicit = checkDb
+        .prepare(`SELECT external, registration_source, payload FROM sessions_v2 WHERE session_uri = ?`)
+        .get(explicitUri);
+      assert.equal(v2Explicit.external, 0);
+      assert.equal(v2Explicit.registration_source, 'explicit');
+      assert.deepEqual(JSON.parse(v2Explicit.payload).data._meta['vscode.session.initiator'], {
+        name: 'vscode-agents-window',
+        title: 'VS Code Agents Window',
+      });
+
+      const sessLegacy = checkDb
+        .prepare(`SELECT external, registration_source FROM sessions WHERE session_uri = ?`)
+        .get(legacyUri);
+      assert.equal(sessLegacy.external, 0);
+      assert.equal(sessLegacy.registration_source, 'restore');
+
+      const stateLegacy = checkDb
+        .prepare(`SELECT value FROM session_state_values WHERE session_uri = ? AND key = 'vscode.session.initiator'`)
+        .get(legacyUri);
+      assert.equal(stateLegacy.value, '{"name":"vscode"}');
+
+      const stateExplicit = checkDb
+        .prepare(`SELECT value FROM session_state_values WHERE session_uri = ? AND key = 'vscode.session.initiator'`)
+        .get(explicitUri);
+      assert.equal(stateExplicit.value, '{"name":"vscode-agents-window","title":"VS Code Agents Window"}');
+
+      const mirrorRow = checkDb
+        .prepare(`SELECT value FROM metadata WHERE key = ?`)
+        .get(`sessionStateLegacyMirror:${legacyUri}`);
+      const parsedMirror = JSON.parse(mirrorRow.value);
+      assert.equal(parsedMirror.entries['["value","vscode.session.initiator"]'], '{"name":"vscode"}');
+      assert.equal(parsedMirror.entries['["value","isArchived"]'], 'true');
+
+      const staleRow = checkDb
+        .prepare(`SELECT value FROM metadata WHERE key = ?`)
+        .get(`sessionsV2Excluded:antigravity:antigravity:/old-stale-0003`);
+      assert.equal(staleRow, undefined, 'staleExternal exclusion should be cleared');
+    } finally {
+      checkDb.close();
+    }
+  } finally {
+    mgr1.dispose();
+    mgr2.dispose();
+    fs.rmSync(tmpStorage, { recursive: true, force: true });
+  }
+});
+
+test('TypeScript bridge treats built-in tsserver as inactive when TypeScript 7 (useTsgo) is active', () => {
+  mockExtensions = new Set(['vscode.typescript-language-features']);
+  mockTsConfig = { unified: false, legacy: undefined };
+  assert.equal(isTsgoActive(), false);
+  assert.equal(isBuiltinTsServerActive(), true);
+
+  // useTsgo=true without native preview extension still runs built-in tsserver.
+  mockTsConfig = { unified: true, legacy: undefined };
+  assert.equal(isTsgoActive(), false);
+  assert.equal(isBuiltinTsServerActive(), true);
+
+  // Native preview installed + js/ts.experimental.useTsgo=true -> tsgo active, built-in tsserver inactive.
+  mockExtensions = new Set(['vscode.typescript-language-features', 'typescriptteam.native-preview']);
+  assert.equal(isTsgoActive(), true);
+  assert.equal(isBuiltinTsServerActive(), false);
+
+  // Legacy typescript.experimental.useTsgo=true fallback also activates tsgo when unified unset.
+  mockTsConfig = { unified: undefined, legacy: true };
+  assert.equal(isTsgoActive(), true);
+  assert.equal(isBuiltinTsServerActive(), false);
+
+  // Unified false overrides legacy true at same scope priority.
+  mockTsConfig = { unified: false, legacy: true };
+  assert.equal(isTsgoActive(), false);
+  assert.equal(isBuiltinTsServerActive(), true);
 });

@@ -707,6 +707,19 @@ function run() {
           return (res?.items || []).find((s) => s.resource === expectedSessionUri);
         }, 20_000, 400);
         assert.ok(listed, `Expected external agy session ${expectedSessionUri} in listSessions`);
+        // Verify discovered agy sessions are first-class non-external vscode-application sessions
+        // so Agents View displays them by default without needing the Application filter toggle.
+        assert.notEqual(
+          listed._meta?.['vscode.session.external'],
+          true,
+          `Expected discovered agy session not to be marked external, got _meta=${JSON.stringify(listed._meta)}`,
+        );
+        const listedInitiator = listed._meta?.['vscode.session.initiator'];
+        assert.equal(
+          listedInitiator?.name,
+          'vscode',
+          `Expected discovered agy session initiator.name='vscode' for default Agents View visibility, got ${JSON.stringify(listedInitiator)}`,
+        );
 
         // Subscribe to the discovered session & its default chat and verify transcript loaded from agy
         const sessSnap = await client.request('subscribe', { channel: expectedSessionUri });

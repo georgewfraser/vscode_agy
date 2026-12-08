@@ -24,6 +24,65 @@ const SUPPORTED_LANGUAGES = [
 const COMMAND_PREFIX = 'antigravity-ts.';
 const TS_DEDUP_PLUGIN_NAME = 'antigravity-ts-dedup-plugin';
 const TS_BRIDGE_AUTHORITY_ENV = 'ANTIGRAVITY_TS_BRIDGE_AUTHORITY';
+const TS_NATIVE_EXTENSION_IDS = [
+  'typescriptteam.vscode-typescript',
+  'typescriptteam.vscode-typescript-nightly',
+  'typescriptteam.native-preview',
+] as const;
+
+const CONFIG_SCOPES = [
+  'globalValue',
+  'workspaceValue',
+  'workspaceFolderValue',
+  'defaultLanguageValue',
+  'globalLanguageValue',
+  'workspaceLanguageValue',
+  'workspaceFolderLanguageValue',
+] as const;
+
+function getConfigScopePriority(
+  inspect: ReturnType<vscode.WorkspaceConfiguration['inspect']>,
+): number {
+  for (let i = CONFIG_SCOPES.length - 1; i >= 0; i--) {
+    if (inspect?.[CONFIG_SCOPES[i]] !== undefined) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Mirrors built-in `vscode.typescript-language-features` activation gating for
+ * TypeScript 7 (`tsgo` Native Preview): when `js/ts.experimental.useTsgo` (or
+ * legacy `typescript.experimental.useTsgo`) is true and a native-preview
+ * extension is installed, built-in `tsserver` is disabled and `tsgo` only
+ * registers on `file://` / `untitled:`, leaving `vscode-agent-host://` without
+ * outline, folding, formatting, selection ranges, or linked editing unless our
+ * bridge serves them.
+ */
+export function isTsgoActive(): boolean {
+  const hasNativeExtension = TS_NATIVE_EXTENSION_IDS.some((id) =>
+    Boolean(vscode.extensions.getExtension(id)),
+  );
+  if (!hasNativeExtension) {
+    return false;
+  }
+  const unified = vscode.workspace.getConfiguration('js/ts');
+  const legacy = vscode.workspace.getConfiguration('typescript');
+  const unifiedPriority = getConfigScopePriority(unified.inspect<boolean>('experimental.useTsgo'));
+  const legacyPriority = getConfigScopePriority(legacy.inspect<boolean>('experimental.useTsgo'));
+  if (unifiedPriority >= 0 && unifiedPriority >= legacyPriority) {
+    return unified.get<boolean>('experimental.useTsgo', false) === true;
+  }
+  return legacy.get<boolean>('experimental.useTsgo', false) === true;
+}
+
+export function isBuiltinTsServerActive(): boolean {
+  if (!vscode.extensions.getExtension('vscode.typescript-language-features')) {
+    return false;
+  }
+  return !isTsgoActive();
+}
 
 interface BuiltinTypeScriptApiV0 {
   configurePlugin(pluginId: string, configuration: Record<string, unknown>): void;
@@ -238,10 +297,16 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
   }
 
   private async _configureBuiltinTsDedupPlugin(enabled: boolean, authority: string): Promise<void> {
+    if (enabled && isTsgoActive()) {
+      this._output.appendLine(
+        '[ts-bridge] TypeScript 7 (useTsgo) active — skipping legacy tsserver dedup plugin and keeping outline/folding/formatting enabled.',
+      );
+      return;
+    }
     const builtinTs = vscode.extensions.getExtension<BuiltinTypeScriptExtensionExports>(
       'vscode.typescript-language-features',
     );
-    if (!builtinTs) {
+    if (!builtinTs || (!enabled && !builtinTs.isActive)) {
       return;
     }
     try {
@@ -284,9 +349,8 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
       language,
     }));
 
-    const hasBuiltinTs = Boolean(
-      vscode.extensions.getExtension('vscode.typescript-language-features'),
-    );
+    const shouldServeAuxiliaryFeatures = (uri: vscode.Uri): boolean =>
+      isOurHostUri(uri) && !isBuiltinTsServerActive();
 
     const clientOptions: LanguageClientOptions = {
       documentSelector,
@@ -347,19 +411,19 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
         provideSignatureHelp: (doc, pos, ctx, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, ctx, token) : undefined,
         provideDocumentSymbols: (doc, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, token) : undefined,
         provideFoldingRanges: (doc, ctx, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, ctx, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, ctx, token) : undefined,
         provideDocumentFormattingEdits: (doc, opts, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, opts, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, opts, token) : undefined,
         provideDocumentRangeFormattingEdits: (doc, range, opts, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, range, opts, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, range, opts, token) : undefined,
         provideOnTypeFormattingEdits: (doc, pos, ch, opts, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, pos, ch, opts, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, pos, ch, opts, token) : undefined,
         provideSelectionRanges: (doc, positions, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, positions, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, positions, token) : undefined,
         provideLinkedEditingRange: (doc, pos, token, next) =>
-          !hasBuiltinTs && isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, pos, token) : undefined,
         provideDocumentHighlights: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideCodeActions: async (doc, range, ctx, token, next) => {
