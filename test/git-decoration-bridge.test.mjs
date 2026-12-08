@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import Module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+class MockEventEmitter {
+  constructor() {
+    this._listeners = [];
+    this.event = (listener) => {
+      this._listeners.push(listener);
+      return {
+        dispose: () => {
+          const idx = this._listeners.indexOf(listener);
+          if (idx >= 0) this._listeners.splice(idx, 1);
+        },
+      };
+    };
+  }
+  fire(value) {
+    for (const fn of [...this._listeners]) fn(value);
+  }
+  dispose() {
+    this._listeners.length = 0;
+  }
+}
+
+class MockThemeColor {
+  constructor(id) {
+    this.id = id;
+  }
+}
+
+class MockFileDecoration {
+  constructor(badge, tooltip, color) {
+    this.badge = badge;
+    this.tooltip = tooltip;
+    this.color = color;
+    this.propagate = undefined;
+  }
+}
+
+const registeredProviders = [];
+const mockVscode = {
+  EventEmitter: MockEventEmitter,
+  ThemeColor: MockThemeColor,
+  FileDecoration: MockFileDecoration,
+  window: {
+    state: { focused: true },
+    registerFileDecorationProvider(provider) {
+      registeredProviders.push(provider);
+      return {
+        dispose() {
+          const idx = registeredProviders.indexOf(provider);
+          if (idx >= 0) registeredProviders.splice(idx, 1);
+        },
+      };
+    },
+    onDidChangeWindowState() {
+      return { dispose() {} };
+    },
+  },
+  workspace: {
+    workspaceFolders: [],
+    onDidSaveTextDocument() {
+      return { dispose() {} };
+    },
+    onDidCreateFiles() {
+      return { dispose() {} };
+    },
+    onDidDeleteFiles() {
+      return { dispose() {} };
+    },
+    onDidRenameFiles() {
+      return { dispose() {} };
+    },
+    onDidChangeWorkspaceFolders() {
+      return { dispose() {} };
+    },
+  },
+};
+
+const origLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === 'vscode') {
+    return mockVscode;
+  }
+  return origLoad.call(this, request, parent, isMain);
+};
+
+const require = Module.createRequire(import.meta.url);
+const {
+  AntigravityGitDecorationBridge,
+  buildRepoStatusSnapshot,
+  lookupDecorationInSnapshot,
+  parseGitStatusPorcelainZ,
+} = require(path.join(repoRoot, 'out', 'gitDecorationBridge.js'));
+
+const token = { isCancellationRequested: false };
+
+function makeAgentHostUri(fsPath, authority = '127.0.0.1__48732') {
+  return {
+    scheme: 'vscode-agent-host',
+    authority,
+    path: fsPath,
+    query: '_ah=eyJzY2hlbWUiOiJmaWxlIn0',
+  };
+}
+
+test('parseGitStatusPorcelainZ handles modified, staged, renamed, conflict, and untracked dirs', () => {
+  const raw = [
+    ' M api_rebuild/tsconfig.json',
+    'A  api_rebuild/src/new-staged.ts',
+    'R  api_rebuild/src/renamed.ts',
+    'api_rebuild/src/old-name.ts',
+    'UU api_rebuild/src/conflict.ts',
+    ' D api_rebuild/src/deleted.ts',
+    '?? api_rebuild/src/components/',
+    '?? api_rebuild/src/primitive.ts',
+    '',
+  ].join('\0');
+
+  const entries = parseGitStatusPorcelainZ(raw);
+  assert.deepEqual(entries, [
+    { indexStatus: ' ', workTreeStatus: 'M', relPath: 'api_rebuild/tsconfig.json', isDirectory: false },
+    { indexStatus: 'A', workTreeStatus: ' ', relPath: 'api_rebuild/src/new-staged.ts', isDirectory: false },
+    { indexStatus: 'R', workTreeStatus: ' ', relPath: 'api_rebuild/src/renamed.ts', isDirectory: false },
+    { indexStatus: 'U', workTreeStatus: 'U', relPath: 'api_rebuild/src/conflict.ts', isDirectory: false },
+    { indexStatus: ' ', workTreeStatus: 'D', relPath: 'api_rebuild/src/deleted.ts', isDirectory: false },
+    { indexStatus: '?', workTreeStatus: '?', relPath: 'api_rebuild/src/components', isDirectory: true },
+    { indexStatus: '?', workTreeStatus: '?', relPath: 'api_rebuild/src/primitive.ts', isDirectory: false },
+  ]);
+});
+
+test('buildRepoStatusSnapshot propagates highest-priority color to parent folders and inherits untracked dirs', () => {
+  const root = '/tmp/fake-repo';
+  const raw = [
+    ' M api_rebuild/tsconfig.json',
+    '?? api_rebuild/src/components/',
+    '?? api_rebuild/src/primitive.ts',
+    ' D removed_dir/gone.ts',
+    '',
+  ].join('\0');
+
+  const snap = buildRepoStatusSnapshot(root, raw);
+
+  // Direct modified file
+  const mod = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/api_rebuild/tsconfig.json');
+  assert.equal(mod?.badge, 'M');
+  assert.equal(mod?.colorId, 'gitDecoration.modifiedResourceForeground');
+
+  // Parent folder `api_rebuild` has both modified (priority 2) and untracked (priority 1) -> Modified wins
+  const apiDir = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/api_rebuild');
+  assert.equal(apiDir?.badge, '•');
+  assert.equal(apiDir?.colorId, 'gitDecoration.modifiedResourceForeground');
+
+  // `api_rebuild/src` has only untracked files -> Untracked color
+  const srcDir = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/api_rebuild/src');
+  assert.equal(srcDir?.badge, '•');
+  assert.equal(srcDir?.colorId, 'gitDecoration.untrackedResourceForeground');
+
+  // Untracked dir and files nested inside it both get Untracked (`U`)
+  const compDir = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/api_rebuild/src/components');
+  assert.equal(compDir?.badge, 'U');
+  assert.equal(compDir?.colorId, 'gitDecoration.untrackedResourceForeground');
+
+  const nestedUntracked = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/api_rebuild/src/components/button.ts');
+  assert.equal(nestedUntracked?.badge, 'U');
+  assert.equal(nestedUntracked?.colorId, 'gitDecoration.untrackedResourceForeground');
+
+  // Deleted file gets D, but does NOT propagate to parent folder
+  const del = lookupDecorationInSnapshot(snap, '/tmp/fake-repo/removed_dir/gone.ts');
+  assert.equal(del?.badge, 'D');
+  assert.equal(lookupDecorationInSnapshot(snap, '/tmp/fake-repo/removed_dir'), undefined);
+});
+
+test('AntigravityGitDecorationBridge decorates real git repo files, folders, untracked dirs, ignored paths, and live edits', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-decor-'));
+  const output = { appendLine() {}, show() {}, dispose() {} };
+  const bridge = new AntigravityGitDecorationBridge(output);
+
+  try {
+    fs.mkdirSync(path.join(dir, 'api_rebuild', 'src', 'components'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'api_rebuild', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'dist/\n*.log\n');
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'tsconfig.json'), '{"compilerOptions":{}}\n');
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'src', 'cache.ts'), 'export const cache = 1;\n');
+
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+    // Create modified, untracked, untracked-dir nested, and gitignored files
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'src', 'primitive.ts'), 'export const p = 1;\n');
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'src', 'components', 'button.ts'), 'export const b = 1;\n');
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'dist', 'bundle.js'), 'console.log(1);\n');
+
+    const authority = '127.0.0.1__48732';
+    bridge.start(authority);
+    assert.equal(bridge.isActive, true);
+    assert.equal(registeredProviders.includes(bridge), true);
+
+    // Must ignore file:// and other authorities
+    assert.equal(
+      await bridge.provideFileDecoration({ scheme: 'file', authority: '', path: path.join(dir, 'api_rebuild', 'tsconfig.json') }, token),
+      undefined,
+    );
+    assert.equal(
+      await bridge.provideFileDecoration(makeAgentHostUri(path.join(dir, 'api_rebuild', 'tsconfig.json'), '127.0.0.1__99999'), token),
+      undefined,
+    );
+
+    // Modified file
+    const modDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'tsconfig.json'), authority),
+      token,
+    );
+    assert.equal(modDec?.badge, 'M');
+    assert.equal(modDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+
+    // Parent folder bubbles Modified color
+    const parentDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild'), authority),
+      token,
+    );
+    assert.equal(parentDec?.badge, '•');
+    assert.equal(parentDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+
+    // Untracked file & nested file inside untracked dir
+    const untrackedDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'src', 'primitive.ts'), authority),
+      token,
+    );
+    assert.equal(untrackedDec?.badge, 'U');
+    assert.equal(untrackedDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
+
+    const nestedDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'src', 'components', 'button.ts'), authority),
+      token,
+    );
+    assert.equal(nestedDec?.badge, 'U');
+    assert.equal(nestedDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
+
+    // Clean tracked file has no decoration
+    const cleanDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'src', 'cache.ts'), authority),
+      token,
+    );
+    assert.equal(cleanDec, undefined);
+
+    // Ignored dir and file get dimmed ignoredResourceForeground with no badge
+    const ignoredDirDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'dist'), authority),
+      token,
+    );
+    assert.equal(ignoredDirDec?.badge, undefined);
+    assert.equal(ignoredDirDec?.color?.id, 'gitDecoration.ignoredResourceForeground');
+
+    const ignoredFileDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'dist', 'bundle.js'), authority),
+      token,
+    );
+    assert.equal(ignoredFileDec?.badge, undefined);
+    assert.equal(ignoredFileDec?.color?.id, 'gitDecoration.ignoredResourceForeground');
+
+    // Live edit on disk + refresh fires onDidChangeFileDecorations and colors newly modified file
+    let changeEvents = 0;
+    const sub = bridge.onDidChangeFileDecorations(() => {
+      changeEvents++;
+    });
+    fs.writeFileSync(path.join(dir, 'api_rebuild', 'src', 'cache.ts'), 'export const cache = 2;\n');
+    await bridge.refreshAll(false);
+    sub.dispose();
+
+    assert.equal(changeEvents, 1, 'Expected onDidChangeFileDecorations to fire once when git status changed');
+    const nowModDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'api_rebuild', 'src', 'cache.ts'), authority),
+      token,
+    );
+    assert.equal(nowModDec?.badge, 'M');
+    assert.equal(nowModDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+  } finally {
+    bridge.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

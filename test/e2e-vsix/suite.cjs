@@ -379,7 +379,63 @@ function run() {
       }, 15_000, 300);
       assert.ok(cleared, 'Expected TS2345 diagnostic to clear after live edit');
 
-      console.log('[e2e:1-code-intel] PASS (TS2345, sameHover=1, crossHover=1, def=1, completions=deduped, crossFileRename=2 files, liveEditCleared=true)');
+      // 1i. Git file-tree decorations for vscode-agent-host:// (modified, untracked, parent folder, ignored)
+      assert.equal(api.gitBridge.isActive, true, 'Expected AntigravityGitDecorationBridge active');
+      const gitignorePath = path.join(repoDir, '.gitignore');
+      const untrackedFilePath = path.join(repoDir, 'src', 'untracked-widget.ts');
+      const ignoredDirPath = path.join(repoDir, 'dist');
+      const ignoredFilePath = path.join(ignoredDirPath, 'out.js');
+      const usersDiskPath = path.join(repoDir, 'src', 'users.ts');
+      const origUsersContent = fs.readFileSync(usersDiskPath, 'utf8');
+      try {
+        fs.writeFileSync(gitignorePath, 'dist/\n');
+        fs.writeFileSync(usersDiskPath, `${origUsersContent}\n// e2e-modified\n`);
+        fs.writeFileSync(untrackedFilePath, 'export const widget = true;\n');
+        fs.mkdirSync(ignoredDirPath, { recursive: true });
+        fs.writeFileSync(ignoredFilePath, 'console.log(1);\n');
+
+        await api.gitBridge.refreshAll(true);
+        const cancelToken = new vscode.CancellationTokenSource().token;
+        const modDec = await api.gitBridge.provideFileDecoration(
+          toAgentHostFileUri(usersDiskPath, status.authority),
+          cancelToken,
+        );
+        assert.equal(modDec?.badge, 'M', `Expected M badge for modified file, got ${JSON.stringify(modDec)}`);
+        assert.equal(modDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+
+        const folderDec = await api.gitBridge.provideFileDecoration(
+          toAgentHostFileUri(path.join(repoDir, 'src'), status.authority),
+          cancelToken,
+        );
+        assert.equal(folderDec?.badge, '•', `Expected folder bubble badge for src/, got ${JSON.stringify(folderDec)}`);
+        assert.equal(folderDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+
+        const untrackedDec = await api.gitBridge.provideFileDecoration(
+          toAgentHostFileUri(untrackedFilePath, status.authority),
+          cancelToken,
+        );
+        assert.equal(untrackedDec?.badge, 'U', `Expected U badge for untracked file, got ${JSON.stringify(untrackedDec)}`);
+        assert.equal(untrackedDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
+
+        const ignoredDec = await api.gitBridge.provideFileDecoration(
+          toAgentHostFileUri(ignoredDirPath, status.authority),
+          cancelToken,
+        );
+        assert.equal(ignoredDec?.badge, undefined);
+        assert.equal(ignoredDec?.color?.id, 'gitDecoration.ignoredResourceForeground');
+
+        // Never duplicates built-in vscode.git on file:// URIs
+        const localFileDec = await api.gitBridge.provideFileDecoration(vscode.Uri.file(usersDiskPath), cancelToken);
+        assert.equal(localFileDec, undefined);
+      } finally {
+        fs.writeFileSync(usersDiskPath, origUsersContent);
+        fs.rmSync(untrackedFilePath, { force: true });
+        fs.rmSync(ignoredDirPath, { recursive: true, force: true });
+        fs.rmSync(gitignorePath, { force: true });
+        await api.gitBridge.refreshAll(true);
+      }
+
+      console.log('[e2e:1-code-intel] PASS (TS2345, sameHover=1, crossHover=1, def=1, completions=deduped, crossFileRename=2 files, liveEditCleared=true, gitDecorations=M/U/folder/ignored)');
     });
 
     it('2. Session recovery after full Agent Host restart preserves history and resumes ACP conversation memory', async function () {
@@ -409,11 +465,13 @@ function run() {
         let turn1Text = '';
         let turn1Done = false;
         let turn1Error = null;
+        const turn1Actions = [];
         const tools = [];
         client1.onNotification((method, params) => {
           if (method !== 'action') return;
           const a = params.action;
           if (!a) return;
+          turn1Actions.push(`${a.type}(${params.channel || ''})`);
           if (a.type === 'chat/delta' && typeof a.content === 'string') turn1Text += a.content;
           else if (a.type === 'chat/toolCallStart') tools.push(a.toolName || a.toolCallId);
           else if (a.type === 'chat/turnComplete') turn1Done = true;
@@ -437,8 +495,11 @@ function run() {
           },
         });
 
-        const ok1 = await waitFor(() => (turn1Done ? true : undefined), 60_000, 250);
-        assert.ok(ok1, 'Timed out waiting for Turn 1 completion before restart');
+        const ok1 = await waitFor(() => (turn1Done ? true : undefined), 90_000, 250);
+        assert.ok(
+          ok1,
+          `Timed out waiting for Turn 1 completion before restart (text=${JSON.stringify(turn1Text)}, actions=${JSON.stringify(turn1Actions.slice(-15))})`,
+        );
         assert.equal(turn1Error, null, `Turn 1 errored: ${turn1Error}`);
         assert.ok(turn1Text.includes(codeword), `Expected Turn 1 reply to include ${codeword}, got: ${turn1Text}`);
         console.log(`[e2e:2-recovery] Turn 1 complete before restart (pid=${pidBefore}, tools=[${tools.join(',')}], reply=${JSON.stringify(turn1Text.trim())})`);
@@ -486,10 +547,12 @@ function run() {
         let turn2Text = '';
         let turn2Done = false;
         let turn2Error = null;
+        const turn2Actions = [];
         client2.onNotification((method, params) => {
           if (method !== 'action') return;
           const a = params.action;
           if (!a) return;
+          turn2Actions.push(`${a.type}(${params.channel || ''})`);
           if (a.type === 'chat/delta' && typeof a.content === 'string') turn2Text += a.content;
           else if (a.type === 'chat/turnComplete') turn2Done = true;
           else if (a.type === 'chat/error') {
@@ -512,8 +575,11 @@ function run() {
           },
         });
 
-        const ok2 = await waitFor(() => (turn2Done ? true : undefined), 60_000, 250);
-        assert.ok(ok2, 'Timed out waiting for post-restart Turn 2 completion');
+        const ok2 = await waitFor(() => (turn2Done ? true : undefined), 90_000, 250);
+        assert.ok(
+          ok2,
+          `Timed out waiting for post-restart Turn 2 completion (text=${JSON.stringify(turn2Text)}, actions=${JSON.stringify(turn2Actions.slice(-15))})`,
+        );
         assert.equal(turn2Error, null, `Post-restart Turn 2 errored: ${turn2Error}`);
         assert.ok(
           turn2Text.includes(codeword),

@@ -1,11 +1,13 @@
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import { AntigravityAgentHostManager, type AgentHostStatus } from './agentHostManager';
+import { AntigravityGitDecorationBridge } from './gitDecorationBridge';
 import { AntigravityTypeScriptBridge } from './typescriptBridge';
 
 export interface AntigravityExtensionApi {
   readonly manager: AntigravityAgentHostManager;
   readonly tsBridge: AntigravityTypeScriptBridge;
+  readonly gitBridge: AntigravityGitDecorationBridge;
   waitForReady(): Promise<AgentHostStatus>;
   getStatus(): AgentHostStatus;
 }
@@ -29,10 +31,12 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
   const output = vscode.window.createOutputChannel('Antigravity Agent', { log: true });
   const manager = new AntigravityAgentHostManager(context, output);
   const tsBridge = new AntigravityTypeScriptBridge(output);
+  const gitBridge = new AntigravityGitDecorationBridge(output);
 
   const startAll = async (): Promise<AgentHostStatus> => {
     const status = await manager.start();
     if (status.running && status.authority) {
+      gitBridge.start(status.authority);
       try {
         await tsBridge.start(status.authority);
       } catch (err) {
@@ -52,6 +56,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
 
   context.subscriptions.push(
     output,
+    gitBridge,
     tsBridge,
     manager,
     vscode.workspace.onDidChangeConfiguration(async (event) => {
@@ -69,7 +74,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
     vscode.commands.registerCommand('antigravity-agent.showStatus', async () => {
       const s = manager.status;
       const summary = s.running
-        ? `Antigravity Agent Host running at ws://${s.address} (pid=${s.pid}, owned=${s.ownedByThisWindow}, tsLsp=${tsBridge.isRunning ? 'ready' : 'off'})`
+        ? `Antigravity Agent Host running at ws://${s.address} (pid=${s.pid}, owned=${s.ownedByThisWindow}, tsLsp=${tsBridge.isRunning ? 'ready' : 'off'}, gitDecorations=${gitBridge.isActive ? 'on' : 'off'})`
         : 'Antigravity Agent Host is not running.';
       output.appendLine(`[status] ${summary}`);
       await vscode.window.showInformationMessage(summary);
@@ -80,9 +85,11 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
     vscode.commands.registerCommand('antigravity-agent.restart', async () => {
       output.appendLine('[extension] Restarting Antigravity Agent Host...');
       try {
+        gitBridge.stop();
         await tsBridge.stop();
         const s = await manager.restart();
         if (s.running && s.authority) {
+          gitBridge.start(s.authority);
           await tsBridge.start(s.authority);
         }
         void vscode.window.showInformationMessage(`Antigravity Agent Host restarted at ws://${s.address}`);
@@ -111,6 +118,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
   return {
     manager,
     tsBridge,
+    gitBridge,
     waitForReady: () => readyPromise,
     getStatus: () => manager.status,
   };
