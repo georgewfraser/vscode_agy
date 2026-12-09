@@ -2,7 +2,7 @@
   "name": "vscode-antigravity-agent",
   "displayName": "Antigravity Agent",
   "description": "Runs Google Antigravity (`agy acp`) inside VS Code's native Agent Host runtime for the Agents Window.",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "publisher": "local",
   "repository": {
     "type": "git",

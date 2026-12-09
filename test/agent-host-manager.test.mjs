@@ -15,7 +15,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const isolatedUnitAppDataName = `agy-unit-test-${process.pid}-${Date.now()}`;
 const isolatedUnitAppDataDir = path.join(os.homedir(), '.gemini', isolatedUnitAppDataName);
 fs.mkdirSync(isolatedUnitAppDataDir, { recursive: true });
-process.env.ANTIGRAVITY_APP_DATA_DIR = isolatedUnitAppDataName;
+process.env.ANTIGRAVITY_ACP_APP_DATA_DIR = isolatedUnitAppDataName;
 process.once('exit', () => {
   try {
     fs.rmSync(isolatedUnitAppDataDir, { recursive: true, force: true });

@@ -447,7 +447,16 @@ function run() {
       const sessionUri = `ahp-session:/e2e-recover-${Date.now()}`;
       let chatUri;
 
-      // Phase A: Create folder-backed session and run Turn 1
+      const browserContextText = [
+        'No browser pages are currently shared with you.',
+        '',
+        '1 page is open but not shared.',
+        "Use the 'open_browser_page' tool to open a new page or to help the user share an existing page.",
+      ].join('\n');
+      const usersFileUri = vscode.Uri.file(path.join(repoDir, 'src', 'users.ts')).toString();
+      const turn1Prompt = `Read src/users.ts and remember this exact secret codeword for my next message: ${codeword}. Reply with only: ACK ${codeword}`;
+
+      // Phase A: Create folder-backed session and run Turn 1 (including Browser Pages workspace attachment + file resource)
       const client1 = await AhpClient.connect(statusBefore.address, statusBefore.connectionToken);
       try {
         await client1.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-recover-1' });
@@ -490,7 +499,21 @@ function run() {
             startedAt: new Date().toISOString(),
             message: {
               origin: { kind: 'user' },
-              text: `Read src/users.ts and remember this exact secret codeword for my next message: ${codeword}. Reply with only: ACK ${codeword}`,
+              text: turn1Prompt,
+              attachments: [
+                {
+                  type: 'simple',
+                  label: 'Browser Pages',
+                  displayKind: 'workspace',
+                  modelRepresentation: browserContextText,
+                },
+                {
+                  type: 'resource',
+                  uri: usersFileUri,
+                  label: 'users.ts',
+                  displayKind: 'document',
+                },
+              ],
             },
           },
         });
@@ -541,7 +564,23 @@ function run() {
           `Expected >= 1 restored turn in chat snapshot after restart, got ${restoredTurns.length}`,
         );
         const restoredJson = JSON.stringify(restoredTurns);
-        assert.ok(restoredJson.includes(codeword), 'Expected Turn 1 content to be restored from SQLite after restart');
+        assert.ok(restoredJson.includes(codeword), 'Expected Turn 1 content to be restored after restart');
+        // Verify native ACP attachment blocks kept Turn 1's replayed bubble text completely clean
+        // (zero Browser Pages or Attached file prefixes) while restoring structured attachments.
+        assert.equal(
+          restoredTurns[0]?.message?.text,
+          turn1Prompt,
+          `Expected replayed Turn 1 message.text to equal pure user prompt without injected prefixes, got: ${JSON.stringify(restoredTurns[0]?.message?.text)}`,
+        );
+        const restoredAtts = restoredTurns[0]?.message?.attachments || [];
+        assert.ok(
+          restoredAtts.some((a) => a.type === 'simple' && a.displayKind === 'workspace' && a.label === 'Browser Pages' && a.modelRepresentation === browserContextText),
+          `Expected restored Browser Pages workspace attachment, got: ${JSON.stringify(restoredAtts)}`,
+        );
+        assert.ok(
+          restoredAtts.some((a) => a.type === 'resource' && a.uri === usersFileUri),
+          `Expected restored users.ts resource attachment, got: ${JSON.stringify(restoredAtts)}`,
+        );
 
         // Send Turn 2 on the recovered chat — tests materializeChat + session/resume|session/load!
         let turn2Text = '';
@@ -708,8 +747,8 @@ function run() {
 
       // Step 1: Create a real session directly via standalone `agy acp` (simulating agy CLI outside VS Code)
       const agyArgs = ['acp'];
-      if (process.env.ANTIGRAVITY_APP_DATA_DIR) {
-        agyArgs.push('--app-data-dir', process.env.ANTIGRAVITY_APP_DATA_DIR);
+      if (process.env.ANTIGRAVITY_ACP_APP_DATA_DIR) {
+        agyArgs.push('--app-data-dir', process.env.ANTIGRAVITY_ACP_APP_DATA_DIR);
       }
       if (process.env.ANTIGRAVITY_GEMINI_DIR) {
         agyArgs.push('--gemini-dir', process.env.ANTIGRAVITY_GEMINI_DIR);

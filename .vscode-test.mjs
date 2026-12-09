@@ -36,7 +36,7 @@ export default defineConfig({
   files: 'out/test/**/*.test.js',
   ...(fromPath ? { useInstallation: { fromPath } } : { version: 'insiders' }),
   env: {
-    ANTIGRAVITY_APP_DATA_DIR: isolatedAppDataName,
+    ANTIGRAVITY_ACP_APP_DATA_DIR: isolatedAppDataName,
   },
   launchArgs: [
     '--agents',

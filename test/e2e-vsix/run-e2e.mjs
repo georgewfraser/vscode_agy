@@ -108,7 +108,7 @@ async function main() {
       extensionTestsEnv: {
         AGY_E2E_EXPECTED_EXT_DIR: installedExtDir,
         AGY_E2E_NODE_MODULES: path.join(repoRoot, 'node_modules'),
-        ANTIGRAVITY_APP_DATA_DIR: isolatedAppDataName,
+        ANTIGRAVITY_ACP_APP_DATA_DIR: isolatedAppDataName,
       },
       launchArgs: [
         '--agents',
