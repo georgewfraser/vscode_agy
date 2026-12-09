@@ -100,6 +100,7 @@ const {
   buildRepoStatusSnapshot,
   lookupDecorationInSnapshot,
   parseGitStatusPorcelainZ,
+  shouldIgnoreWorkTreeWatchEvent,
 } = require(path.join(repoRoot, 'out', 'gitDecorationBridge.js'));
 
 const token = { isCancellationRequested: false };
@@ -305,6 +306,84 @@ test('AntigravityGitDecorationBridge decorates real git repo files, folders, unt
       token,
     );
     assert.equal(gitBlobDec, undefined, 'Expected git-blob diff snapshot URI to be ignored');
+  } finally {
+    bridge.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shouldIgnoreWorkTreeWatchEvent filters noisy internals while keeping source and .gitignore changes', () => {
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('.git/index'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('sub/.git/HEAD'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('node_modules/pkg/index.js'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('api/node_modules/foo.js'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('src/.DS_Store'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('.pytest_cache/v/cache'), true);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('src/new-agent-file.ts'), false);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent('.gitignore'), false);
+  assert.equal(shouldIgnoreWorkTreeWatchEvent(undefined), false);
+});
+
+test('externally created agent files turn green immediately on first provideFileDecoration and via working-tree watcher', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-instant-'));
+  const authority = '127.0.0.1__48732';
+  const bridge = new AntigravityGitDecorationBridge({ appendLine() {} });
+
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'index.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    bridge.start(authority);
+
+    // Warm the initial clean snapshot.
+    const cleanDec = await bridge.provideFileDecoration(
+      makeAgentHostUri(path.join(dir, 'src', 'index.ts'), authority),
+      token,
+    );
+    assert.equal(cleanDec, undefined);
+
+    // Brief pause so the new file's timestamp is strictly newer than initial snapshot start.
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1) Simulate an agent creating a brand-new file on disk right before File Explorer asks for its decoration.
+    const instantFile = path.join(dir, 'src', 'agent-created-instant.ts');
+    fs.writeFileSync(instantFile, 'export const created = true;\n');
+
+    // WITHOUT calling refreshAll() or waiting for the 3s poll, the VERY FIRST provideFileDecoration must return green `U`!
+    const instantDec = await bridge.provideFileDecoration(makeAgentHostUri(instantFile, authority), token);
+    assert.equal(instantDec?.badge, 'U', 'Expected newly created file to get U badge on first render');
+    assert.equal(instantDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
+
+    // 2) Simulate an agent creating another file while VS Code isn't even calling provideFileDecoration yet:
+    // the working-tree watcher must fire onDidChangeFileDecorations well under the 3s poll!
+    await new Promise((r) => setTimeout(r, 150));
+    const watchedFile = path.join(dir, 'src', 'agent-watched.ts');
+    const fired = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        sub.dispose();
+        reject(new Error('Timed out waiting for working-tree watcher to fire onDidChangeFileDecorations'));
+      }, 1_500);
+      const sub = bridge.onDidChangeFileDecorations(() => {
+        clearTimeout(timer);
+        sub.dispose();
+        resolve(true);
+      });
+    });
+    fs.writeFileSync(watchedFile, 'export const watched = true;\n');
+    await fired;
+
+    const watchedDec = await bridge.provideFileDecoration(makeAgentHostUri(watchedFile, authority), token);
+    assert.equal(watchedDec?.badge, 'U');
+    assert.equal(watchedDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
+
+    const parentDirDec = await bridge.provideFileDecoration(makeAgentHostUri(path.join(dir, 'src'), authority), token);
+    assert.equal(parentDirDec?.badge, '•');
+    assert.equal(parentDirDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
   } finally {
     bridge.dispose();
     fs.rmSync(dir, { recursive: true, force: true });

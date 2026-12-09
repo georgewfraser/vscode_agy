@@ -9,10 +9,39 @@ const execFileAsync = promisify(execFile);
 
 const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const POLL_INTERVAL_MS = 3_000;
-const WATCH_DEBOUNCE_MS = 250;
+const WATCH_DEBOUNCE_MS = 100;
 const CHECK_IGNORE_DEBOUNCE_MS = 60;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const STALE_TIMESTAMP_SLOP_MS = 10;
+
+const IGNORED_WORKTREE_WATCH_SEGMENTS = new Set([
+  '.git',
+  'node_modules',
+  '.vscode-test',
+  '.pytest_cache',
+  '.ruff_cache',
+  '__pycache__',
+  '.next',
+  '.turbo',
+]);
+
+export function shouldIgnoreWorkTreeWatchEvent(filename: string | undefined): boolean {
+  if (!filename) {
+    return false;
+  }
+  const normalized = filename.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (!seg) {
+      continue;
+    }
+    if (IGNORED_WORKTREE_WATCH_SEGMENTS.has(seg) || seg === '.DS_Store') {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface ParsedGitEntry {
   readonly indexStatus: string;
@@ -393,8 +422,12 @@ interface TrackedRepo {
   readonly rootKey: string;
   snapshot: RepoStatusSnapshot | undefined;
   refreshPromise: Promise<RepoStatusSnapshot> | undefined;
+  refreshPending: boolean;
+  pendingClearIgnoreCache: boolean;
+  lastRefreshStartedAt: number;
   lastRefreshedAt: number;
   gitWatcher: fs.FSWatcher | undefined;
+  workTreeWatcher: fs.FSWatcher | undefined;
   debounceTimer: ReturnType<typeof setTimeout> | undefined;
   readonly ignoredCache: Map<string, boolean>;
   readonly pendingIgnores: Map<string, PendingIgnoreRequest>;
@@ -553,14 +586,31 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
       return undefined;
     }
 
-    const snapshot = repo.snapshot ?? (await this._refreshRepo(repo, false));
+    let snapshot = repo.snapshot ?? (await this._refreshRepo(repo, false));
     if (token.isCancellationRequested) {
       return undefined;
     }
 
-    const spec = lookupDecorationInSnapshot(snapshot, fsPath);
+    let spec = lookupDecorationInSnapshot(snapshot, fsPath);
     if (spec) {
       return toVsCodeFileDecoration(spec);
+    }
+
+    // If a file was just created or modified on disk by an external process (e.g. an agent)
+    // after our cached `git status` snapshot started, refresh immediately so the very first
+    // render shows the green `U` / amber `M` badge instead of flashing plain white.
+    if (await this._isPathNewerThanSnapshot(repo, fsPath)) {
+      if (token.isCancellationRequested) {
+        return undefined;
+      }
+      snapshot = await this._refreshRepo(repo, false, true);
+      if (token.isCancellationRequested) {
+        return undefined;
+      }
+      spec = lookupDecorationInSnapshot(snapshot, fsPath);
+      if (spec) {
+        return toVsCodeFileDecoration(spec);
+      }
     }
 
     // Not modified/untracked — check if gitignored (dims node_modules, dist, caches, etc.)
@@ -572,6 +622,23 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
       return undefined;
     }
     return ignored ? toVsCodeFileDecoration(IGNORED_DECORATION_SPEC) : undefined;
+  }
+
+  private async _isPathNewerThanSnapshot(repo: TrackedRepo, fsPath: string): Promise<boolean> {
+    if (repo.lastRefreshStartedAt <= 0) {
+      return false;
+    }
+    try {
+      const stat = await fs.promises.stat(fsPath);
+      const newestMs = Math.max(stat.mtimeMs || 0, stat.ctimeMs || 0, stat.birthtimeMs || 0);
+      const now = Date.now();
+      return (
+        newestMs >= repo.lastRefreshStartedAt - STALE_TIMESTAMP_SLOP_MS &&
+        newestMs <= now + 5_000
+      );
+    } catch {
+      return false;
+    }
   }
 
   private _isOurHostUri(uri: vscode.Uri): boolean {
@@ -614,8 +681,12 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
         rootKey,
         snapshot: undefined,
         refreshPromise: undefined,
+        refreshPending: false,
+        pendingClearIgnoreCache: false,
+        lastRefreshStartedAt: 0,
         lastRefreshedAt: 0,
         gitWatcher: undefined,
+        workTreeWatcher: undefined,
         debounceTimer: undefined,
         ignoredCache: new Map(),
         pendingIgnores: new Map(),
@@ -623,6 +694,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
       };
       this._repos.set(rootKey, repo);
       this._startGitWatcher(repo);
+      this._startWorkTreeWatcher(repo);
     }
     return repo;
   }
@@ -667,6 +739,62 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     }
   }
 
+  private _startWorkTreeWatcher(repo: TrackedRepo): void {
+    try {
+      const watcher = fs.watch(repo.root, { recursive: true }, (_eventType, filename) => {
+        const name = typeof filename === 'string' ? filename : undefined;
+        if (shouldIgnoreWorkTreeWatchEvent(name)) {
+          return;
+        }
+        if (name) {
+          const fullPath = path.resolve(repo.root, name);
+          // Skip writes inside paths we already know are gitignored (e.g. dist/, build outputs)
+          // unless `.gitignore` itself changed.
+          const isGitIgnore = /(?:^|[\\/])\.gitignore$/.test(name);
+          if (!isGitIgnore && this._isCachedAsIgnored(repo, fullPath)) {
+            return;
+          }
+          this._scheduleRepoRefresh(repo, isGitIgnore);
+          return;
+        }
+        this._scheduleRepoRefresh(repo, false);
+      });
+      watcher.on('error', () => {
+        try {
+          watcher.close();
+        } catch {
+          // ignore
+        }
+        if (repo.workTreeWatcher === watcher) {
+          repo.workTreeWatcher = undefined;
+        }
+      });
+      repo.workTreeWatcher = watcher;
+    } catch {
+      // Non-fatal on platforms/filesystems without recursive fs.watch support.
+    }
+  }
+
+  private _isCachedAsIgnored(repo: TrackedRepo, resolvedFsPath: string): boolean {
+    let current = resolvedFsPath;
+    for (let depth = 0; depth < 32; depth++) {
+      const key = normalizeFsKey(current);
+      if (key === repo.rootKey) {
+        return false;
+      }
+      const cached = repo.ignoredCache.get(key);
+      if (cached === true) {
+        return true;
+      }
+      const parent = path.dirname(current);
+      if (!parent || parent === current) {
+        return false;
+      }
+      current = parent;
+    }
+    return false;
+  }
+
   private _scheduleRefreshForPath(fsPath: string, clearIgnoreCache: boolean): void {
     const repo = this._getOrTrackRepoForPath(fsPath);
     if (repo) {
@@ -688,16 +816,30 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     repo.debounceTimer.unref?.();
   }
 
-  private async _refreshRepo(repo: TrackedRepo, clearIgnoreCache: boolean): Promise<RepoStatusSnapshot> {
+  private async _refreshRepo(
+    repo: TrackedRepo,
+    clearIgnoreCache: boolean,
+    queueFollowUpIfInFlight = false,
+  ): Promise<RepoStatusSnapshot> {
     if (clearIgnoreCache) {
       repo.ignoredCache.clear();
     }
     if (repo.refreshPromise) {
+      if (queueFollowUpIfInFlight) {
+        repo.refreshPending = true;
+        repo.pendingClearIgnoreCache = repo.pendingClearIgnoreCache || clearIgnoreCache;
+        await repo.refreshPromise;
+        if (repo.refreshPromise) {
+          return repo.refreshPromise;
+        }
+        return repo.snapshot ?? buildRepoStatusSnapshot(repo.root, '');
+      }
       return repo.refreshPromise;
     }
 
     const run = (async (): Promise<RepoStatusSnapshot> => {
       const prevRaw = repo.snapshot?.rawOutput;
+      repo.lastRefreshStartedAt = Date.now();
       let stdout = '';
       try {
         const result = await execFileAsync(
@@ -737,6 +879,12 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     })().finally(() => {
       if (repo.refreshPromise === run) {
         repo.refreshPromise = undefined;
+      }
+      if (repo.refreshPending && !this._disposed && this._repos.has(repo.rootKey)) {
+        const nextClearIgnore = repo.pendingClearIgnoreCache;
+        repo.refreshPending = false;
+        repo.pendingClearIgnoreCache = false;
+        void this._refreshRepo(repo, nextClearIgnore, false);
       }
     });
 
@@ -839,6 +987,14 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
         // ignore
       }
       repo.gitWatcher = undefined;
+    }
+    if (repo.workTreeWatcher) {
+      try {
+        repo.workTreeWatcher.close();
+      } catch {
+        // ignore
+      }
+      repo.workTreeWatcher = undefined;
     }
     for (const pending of repo.pendingIgnores.values()) {
       for (const r of pending.resolvers) r(false);
