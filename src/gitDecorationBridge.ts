@@ -43,10 +43,13 @@ export function shouldIgnoreWorkTreeWatchEvent(filename: string | undefined): bo
   return false;
 }
 
+export const ANTIGRAVITY_GIT_ORIGINAL_SCHEME = 'antigravity-git-head';
+
 export interface ParsedGitEntry {
   readonly indexStatus: string;
   readonly workTreeStatus: string;
   readonly relPath: string;
+  readonly originalRelPath?: string;
   readonly isDirectory: boolean;
 }
 
@@ -63,6 +66,7 @@ export interface RepoStatusSnapshot {
   readonly fileDecorations: Map<string, GitDecorationSpec>;
   readonly folderDecorations: Map<string, GitDecorationSpec>;
   readonly untrackedDirKeys: string[];
+  readonly renamedFrom: Map<string, string>;
 }
 
 export function normalizeFsKey(fsPath: string): string {
@@ -92,9 +96,10 @@ export function parseGitStatusPorcelainZ(stdout: string): ParsedGitEntry[] {
       continue;
     }
     let rawRelPath = token.slice(3);
+    let originalRelPath: string | undefined;
     // In porcelain v1 -z, renames/copies ('R' or 'C') are followed by an extra NUL-terminated original path.
     if (indexStatus === 'R' || indexStatus === 'C' || workTreeStatus === 'R' || workTreeStatus === 'C') {
-      i++;
+      originalRelPath = tokens[++i] || undefined;
     }
     if (!rawRelPath) {
       continue;
@@ -110,6 +115,7 @@ export function parseGitStatusPorcelainZ(stdout: string): ParsedGitEntry[] {
       indexStatus,
       workTreeStatus,
       relPath: rawRelPath,
+      ...(originalRelPath ? { originalRelPath } : {}),
       isDirectory,
     });
   }
@@ -281,6 +287,7 @@ export function buildRepoStatusSnapshot(repoRoot: string, rawOutput: string): Re
   const fileDecorations = new Map<string, GitDecorationSpec>();
   const folderDecorations = new Map<string, GitDecorationSpec>();
   const untrackedDirKeys: string[] = [];
+  const renamedFrom = new Map<string, string>();
 
   for (const entry of parseGitStatusPorcelainZ(rawOutput)) {
     const spec = classifyGitStatus(entry.indexStatus, entry.workTreeStatus);
@@ -289,6 +296,9 @@ export function buildRepoStatusSnapshot(repoRoot: string, rawOutput: string): Re
     }
     const absPath = path.resolve(normalizedRoot, entry.relPath);
     const key = normalizeFsKey(absPath);
+    if (entry.originalRelPath) {
+      renamedFrom.set(key, entry.originalRelPath);
+    }
     const existing = fileDecorations.get(key);
     if (!existing || spec.priority >= existing.priority) {
       fileDecorations.set(key, spec);
@@ -332,6 +342,7 @@ export function buildRepoStatusSnapshot(repoRoot: string, rawOutput: string): Re
     fileDecorations,
     folderDecorations,
     untrackedDirKeys,
+    renamedFrom,
   };
 }
 
@@ -432,6 +443,7 @@ interface TrackedRepo {
   readonly ignoredCache: Map<string, boolean>;
   readonly pendingIgnores: Map<string, PendingIgnoreRequest>;
   ignoreTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly activeOriginalUris: Map<string, vscode.Uri>;
 }
 
 function toVsCodeFileDecoration(spec: GitDecorationSpec): vscode.FileDecoration {
@@ -456,13 +468,20 @@ const IGNORED_DECORATION_SPEC: GitDecorationSpec = {
  * parent-folder change indicators, and `.gitignore` dimming for local
  * `vscode-agent-host://<authority>` files in VS Code's Agents Window.
  */
-export class AntigravityGitDecorationBridge implements vscode.FileDecorationProvider, vscode.Disposable {
+export class AntigravityGitDecorationBridge
+  implements vscode.FileDecorationProvider, vscode.QuickDiffProvider, vscode.TextDocumentContentProvider, vscode.Disposable
+{
   private readonly _onDidChangeFileDecorations = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
   readonly onDidChangeFileDecorations = this._onDidChangeFileDecorations.event;
+
+  private readonly _onDidChangeOriginalContent = new vscode.EventEmitter<vscode.Uri>();
+  readonly onDidChange = this._onDidChangeOriginalContent.event;
 
   private _authority: string | undefined;
   private _authorityLower: string | undefined;
   private _registration: vscode.Disposable | undefined;
+  private _contentProviderRegistration: vscode.Disposable | undefined;
+  private _sourceControl: vscode.SourceControl | undefined;
   private _pollTimer: ReturnType<typeof setInterval> | undefined;
   private readonly _repos = new Map<string, TrackedRepo>();
   private readonly _dirToRepoRoot = new Map<string, string | null>();
@@ -472,6 +491,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
   constructor(private readonly _output: vscode.LogOutputChannel) {
     this._disposables.push(
       this._onDidChangeFileDecorations,
+      this._onDidChangeOriginalContent,
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (!this._isOurHostUri(doc.uri)) {
           return;
@@ -479,6 +499,15 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
         const clearIgnore = /(?:^|\/)\.gitignore$/.test(doc.uri.path);
         this._scheduleRefreshForPath(doc.uri.path, clearIgnore);
       }),
+      ...(typeof vscode.workspace.onDidOpenTextDocument === 'function'
+        ? [
+            vscode.workspace.onDidOpenTextDocument((doc) => {
+              if (this._isOurHostUri(doc.uri)) {
+                this._ensureQuickDiffRegistered();
+              }
+            }),
+          ]
+        : []),
       vscode.workspace.onDidCreateFiles((event) => {
         for (const uri of event.files) {
           if (this._isOurHostUri(uri)) {
@@ -532,6 +561,12 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     this._authority = authority;
     this._authorityLower = lower;
     this._registration = vscode.window.registerFileDecorationProvider(this);
+    if (typeof vscode.workspace.registerTextDocumentContentProvider === 'function') {
+      this._contentProviderRegistration = vscode.workspace.registerTextDocumentContentProvider(
+        ANTIGRAVITY_GIT_ORIGINAL_SCHEME,
+        this,
+      );
+    }
     this._pollTimer = setInterval(() => {
       if (vscode.window.state.focused && this._repos.size > 0) {
         void this.refreshAll(false);
@@ -539,6 +574,9 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     }, POLL_INTERVAL_MS);
     this._pollTimer.unref?.();
     this._warmWorkspaceFolders();
+    if (this._hasOpenHostDocuments()) {
+      this._ensureQuickDiffRegistered();
+    }
     this._output.appendLine(`[git-decorations] Active for vscode-agent-host://${authority}`);
   }
 
@@ -550,6 +588,14 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     if (this._registration) {
       this._registration.dispose();
       this._registration = undefined;
+    }
+    if (this._contentProviderRegistration) {
+      this._contentProviderRegistration.dispose();
+      this._contentProviderRegistration = undefined;
+    }
+    if (this._sourceControl) {
+      this._sourceControl.dispose();
+      this._sourceControl = undefined;
     }
     for (const repo of this._repos.values()) {
       this._disposeRepo(repo);
@@ -575,6 +621,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     if (this._disposed || !this._isOurHostUri(uri) || !uri.path) {
       return undefined;
     }
+    this._ensureQuickDiffRegistered();
     const fsPath = path.resolve(uri.path);
     // Never decorate `.git` internals
     if (/(?:^|[\\/])\.git(?:[\\/]|$)/.test(fsPath)) {
@@ -648,9 +695,135 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     );
   }
 
+  private _hasOpenHostDocuments(): boolean {
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      if (this._isOurHostUri(folder.uri)) {
+        return true;
+      }
+    }
+    for (const doc of vscode.workspace.textDocuments ?? []) {
+      if (this._isOurHostUri(doc.uri)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private _ensureQuickDiffRegistered(): void {
+    if (this._disposed || !this._authority || this._sourceControl) {
+      return;
+    }
+    if (typeof vscode.scm?.createSourceControl !== 'function') {
+      return;
+    }
+    try {
+      const sc = vscode.scm.createSourceControl('antigravity-git', 'Antigravity Git');
+      sc.quickDiffProvider = this;
+      this._sourceControl = sc;
+    } catch (err) {
+      this._output.appendLine(
+        `[git-decorations] Failed to register QuickDiffProvider: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async provideOriginalResource(
+    uri: vscode.Uri,
+    token?: vscode.CancellationToken,
+  ): Promise<vscode.Uri | undefined> {
+    if (this._disposed || !this._isOurHostUri(uri) || !uri.path) {
+      return undefined;
+    }
+    const fsPath = path.resolve(uri.path);
+    if (/(?:^|[\\/])\.git(?:[\\/]|$)/.test(fsPath)) {
+      return undefined;
+    }
+
+    const repo = this._getOrTrackRepoForPath(fsPath);
+    if (!repo) {
+      return undefined;
+    }
+
+    const snapshot = repo.snapshot ?? (await this._refreshRepo(repo, false));
+    if (token?.isCancellationRequested) {
+      return undefined;
+    }
+
+    const spec = lookupDecorationInSnapshot(snapshot, fsPath);
+    // Untracked files have no HEAD baseline (matches built-in vscode.git QuickDiffProvider).
+    if (spec?.badge === 'U') {
+      return undefined;
+    }
+
+    if (normalizeFsKey(fsPath) === repo.rootKey) {
+      return undefined;
+    }
+    const ignored = await this._isIgnored(repo, fsPath);
+    if (token?.isCancellationRequested || ignored) {
+      return undefined;
+    }
+
+    const key = normalizeFsKey(fsPath);
+    const relPath =
+      snapshot.renamedFrom.get(key) ??
+      path.relative(repo.root, fsPath).split(path.sep).join('/');
+    if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+      return undefined;
+    }
+
+    const originalUri = vscode.Uri.from({
+      scheme: ANTIGRAVITY_GIT_ORIGINAL_SCHEME,
+      path: fsPath,
+      query: encodeURIComponent(JSON.stringify({ root: repo.root, relPath })),
+    });
+    repo.activeOriginalUris.set(originalUri.toString(), originalUri);
+    return originalUri;
+  }
+
+  async provideTextDocumentContent(
+    uri: vscode.Uri,
+    token?: vscode.CancellationToken,
+  ): Promise<string> {
+    if (uri.scheme !== ANTIGRAVITY_GIT_ORIGINAL_SCHEME || !uri.query) {
+      return '';
+    }
+    let parsed: { root?: unknown; relPath?: unknown };
+    try {
+      parsed = JSON.parse(decodeURIComponent(uri.query)) as { root?: unknown; relPath?: unknown };
+    } catch {
+      return '';
+    }
+    if (typeof parsed.root !== 'string' || typeof parsed.relPath !== 'string' || !parsed.relPath) {
+      return '';
+    }
+    if (token?.isCancellationRequested) {
+      return '';
+    }
+    try {
+      const result = await execFileAsync(
+        'git',
+        ['--no-optional-locks', 'show', `HEAD:${parsed.relPath}`],
+        {
+          cwd: parsed.root,
+          timeout: GIT_TIMEOUT_MS,
+          maxBuffer: GIT_MAX_BUFFER,
+          env: {
+            ...process.env,
+            GIT_OPTIONAL_LOCKS: '0',
+          },
+        },
+      );
+      return result.stdout;
+    } catch {
+      // Newly added/staged files or repos with no commits yet have no HEAD blob -> empty baseline.
+      return '';
+    }
+  }
+
   private _warmWorkspaceFolders(): void {
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       if (this._isOurHostUri(folder.uri) && folder.uri.path) {
+        this._ensureQuickDiffRegistered();
         const repo = this._getOrTrackRepoForPath(folder.uri.path);
         if (repo) {
           void this._refreshRepo(repo, false);
@@ -691,6 +864,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
         ignoredCache: new Map(),
         pendingIgnores: new Map(),
         ignoreTimer: undefined,
+        activeOriginalUris: new Map(),
       };
       this._repos.set(rootKey, repo);
       this._startGitWatcher(repo);
@@ -872,8 +1046,14 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
       if (prevRaw !== undefined && (prevRaw !== stdout || clearIgnoreCache)) {
         repo.ignoredCache.clear();
         this._onDidChangeFileDecorations.fire(undefined);
+        for (const originalUri of repo.activeOriginalUris.values()) {
+          this._onDidChangeOriginalContent.fire(originalUri);
+        }
       } else if (clearIgnoreCache) {
         this._onDidChangeFileDecorations.fire(undefined);
+        for (const originalUri of repo.activeOriginalUris.values()) {
+          this._onDidChangeOriginalContent.fire(originalUri);
+        }
       }
       return nextSnapshot;
     })().finally(() => {
@@ -1001,6 +1181,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
     }
     repo.pendingIgnores.clear();
     repo.ignoredCache.clear();
+    repo.activeOriginalUris.clear();
   }
 
   dispose(): void {

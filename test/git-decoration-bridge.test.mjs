@@ -47,10 +47,42 @@ class MockFileDecoration {
 }
 
 const registeredProviders = [];
+const createdSourceControls = [];
+const registeredContentProviders = new Map();
 const mockVscode = {
   EventEmitter: MockEventEmitter,
   ThemeColor: MockThemeColor,
   FileDecoration: MockFileDecoration,
+  Uri: {
+    from(components) {
+      return {
+        scheme: components.scheme,
+        authority: components.authority ?? '',
+        path: components.path ?? '',
+        query: components.query ?? '',
+        toString() {
+          return `${this.scheme}://${this.authority}${this.path}${this.query ? `?${this.query}` : ''}`;
+        },
+      };
+    },
+  },
+  scm: {
+    createSourceControl(id, label) {
+      const sc = {
+        id,
+        label,
+        quickDiffProvider: undefined,
+        disposed: false,
+        dispose() {
+          this.disposed = true;
+          const idx = createdSourceControls.indexOf(sc);
+          if (idx >= 0) createdSourceControls.splice(idx, 1);
+        },
+      };
+      createdSourceControls.push(sc);
+      return sc;
+    },
+  },
   window: {
     state: { focused: true },
     registerFileDecorationProvider(provider) {
@@ -68,6 +100,18 @@ const mockVscode = {
   },
   workspace: {
     workspaceFolders: [],
+    textDocuments: [],
+    registerTextDocumentContentProvider(scheme, provider) {
+      registeredContentProviders.set(scheme, provider);
+      return {
+        dispose() {
+          registeredContentProviders.delete(scheme);
+        },
+      };
+    },
+    onDidOpenTextDocument() {
+      return { dispose() {} };
+    },
     onDidSaveTextDocument() {
       return { dispose() {} };
     },
@@ -96,6 +140,7 @@ Module._load = function (request, parent, isMain) {
 
 const require = Module.createRequire(import.meta.url);
 const {
+  ANTIGRAVITY_GIT_ORIGINAL_SCHEME,
   AntigravityGitDecorationBridge,
   buildRepoStatusSnapshot,
   lookupDecorationInSnapshot,
@@ -131,7 +176,13 @@ test('parseGitStatusPorcelainZ handles modified, staged, renamed, conflict, and 
   assert.deepEqual(entries, [
     { indexStatus: ' ', workTreeStatus: 'M', relPath: 'api_rebuild/tsconfig.json', isDirectory: false },
     { indexStatus: 'A', workTreeStatus: ' ', relPath: 'api_rebuild/src/new-staged.ts', isDirectory: false },
-    { indexStatus: 'R', workTreeStatus: ' ', relPath: 'api_rebuild/src/renamed.ts', isDirectory: false },
+    {
+      indexStatus: 'R',
+      workTreeStatus: ' ',
+      relPath: 'api_rebuild/src/renamed.ts',
+      originalRelPath: 'api_rebuild/src/old-name.ts',
+      isDirectory: false,
+    },
     { indexStatus: 'U', workTreeStatus: 'U', relPath: 'api_rebuild/src/conflict.ts', isDirectory: false },
     { indexStatus: ' ', workTreeStatus: 'D', relPath: 'api_rebuild/src/deleted.ts', isDirectory: false },
     { indexStatus: '?', workTreeStatus: '?', relPath: 'api_rebuild/src/components', isDirectory: true },
@@ -386,6 +437,104 @@ test('externally created agent files turn green immediately on first provideFile
     assert.equal(parentDirDec?.color?.id, 'gitDecoration.untrackedResourceForeground');
   } finally {
     bridge.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('QuickDiffProvider serves HEAD baseline for tracked/renamed files, skips untracked/git-blob/file://, and lazily creates SourceControl', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-quickdiff-'));
+  const authority = '127.0.0.1__48732';
+  const bridge = new AntigravityGitDecorationBridge({ appendLine() {} });
+  createdSourceControls.length = 0;
+
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'dist/\n');
+    fs.writeFileSync(path.join(dir, 'src', 'tracked.ts'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(dir, 'src', 'old_name.ts'), 'export const renamed = "head";\n');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    // Modify tracked file, rename old_name.ts -> new_name.ts, add untracked & ignored files
+    fs.writeFileSync(path.join(dir, 'src', 'tracked.ts'), 'export const v = 2;\nexport const extra = 3;\n');
+    execFileSync('git', ['mv', 'src/old_name.ts', 'src/new_name.ts'], { cwd: dir, stdio: 'pipe' });
+    fs.writeFileSync(path.join(dir, 'src', 'new_name.ts'), 'export const renamed = "edited";\n');
+    fs.writeFileSync(path.join(dir, 'src', 'untracked.ts'), 'export const u = 1;\n');
+    fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'dist', 'out.js'), 'ignored\n');
+
+    bridge.start(authority);
+    // No vscode-agent-host:// folders/docs seen yet -> must NOT clutter regular Editor SCM views.
+    assert.equal(createdSourceControls.length, 0);
+    assert.equal(registeredContentProviders.has(ANTIGRAVITY_GIT_ORIGINAL_SCHEME), true);
+
+    // Once a vscode-agent-host:// URI is seen, SourceControl + quickDiffProvider registers lazily.
+    await bridge.provideFileDecoration(makeAgentHostUri(path.join(dir, 'src', 'tracked.ts'), authority), token);
+    assert.equal(createdSourceControls.length, 1);
+    assert.equal(createdSourceControls[0].quickDiffProvider, bridge);
+
+    // Tracked modified file -> original URI points to HEAD content ('export const v = 1;\n')
+    const trackedOrig = await bridge.provideOriginalResource(
+      makeAgentHostUri(path.join(dir, 'src', 'tracked.ts'), authority),
+      token,
+    );
+    assert.equal(trackedOrig?.scheme, ANTIGRAVITY_GIT_ORIGINAL_SCHEME);
+    assert.equal(await bridge.provideTextDocumentContent(trackedOrig, token), 'export const v = 1;\n');
+
+    // Renamed + modified file -> original URI resolves HEAD content of the pre-rename path
+    const renamedOrig = await bridge.provideOriginalResource(
+      makeAgentHostUri(path.join(dir, 'src', 'new_name.ts'), authority),
+      token,
+    );
+    assert.equal(renamedOrig?.scheme, ANTIGRAVITY_GIT_ORIGINAL_SCHEME);
+    assert.equal(await bridge.provideTextDocumentContent(renamedOrig, token), 'export const renamed = "head";\n');
+
+    // Untracked, ignored, local file://, and git-blob: URIs must all return undefined
+    assert.equal(
+      await bridge.provideOriginalResource(makeAgentHostUri(path.join(dir, 'src', 'untracked.ts'), authority), token),
+      undefined,
+    );
+    assert.equal(
+      await bridge.provideOriginalResource(makeAgentHostUri(path.join(dir, 'dist', 'out.js'), authority), token),
+      undefined,
+    );
+    assert.equal(
+      await bridge.provideOriginalResource({ scheme: 'file', authority: '', path: path.join(dir, 'src', 'tracked.ts'), query: '' }, token),
+      undefined,
+    );
+    const gitBlobMeta = Buffer.from(JSON.stringify({ scheme: 'git-blob', query: '{"ref":"HEAD"}' }), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    assert.equal(
+      await bridge.provideOriginalResource(
+        { scheme: 'vscode-agent-host', authority, path: path.join(dir, 'src', 'tracked.ts'), query: `_ah=${gitBlobMeta}` },
+        token,
+      ),
+      undefined,
+    );
+
+    // Committing changes fires onDidChange for tracked original URIs and updates HEAD content
+    let contentChangeCount = 0;
+    const sub = bridge.onDidChange(() => {
+      contentChangeCount++;
+    });
+    execFileSync('git', ['add', 'src/tracked.ts'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'update tracked'], { cwd: dir, stdio: 'pipe' });
+    await bridge.refreshAll(false);
+    sub.dispose();
+    assert.ok(contentChangeCount >= 1, 'Expected onDidChange to fire for active QuickDiff URIs after commit');
+    assert.equal(
+      await bridge.provideTextDocumentContent(trackedOrig, token),
+      'export const v = 2;\nexport const extra = 3;\n',
+    );
+  } finally {
+    bridge.dispose();
+    assert.equal(createdSourceControls.length, 0);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

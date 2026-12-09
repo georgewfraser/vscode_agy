@@ -105,6 +105,28 @@ export {
 };
 
 /**
+ * Defense-in-depth transport guard: `code2Protocol` converts every valid working-tree
+ * `vscode-agent-host://` URI to `file://`, so any outgoing LSP request/notification
+ * whose `textDocument.uri` (or `uri`) still starts with `vscode-agent-host:` came
+ * from a rejected non-working-tree document (e.g. a `git-blob:` diff snapshot) and
+ * must not be sent to `typescript-language-server`.
+ */
+export function hasBlockedAgentHostProtocolUri(params: unknown): boolean {
+  if (!params || typeof params !== 'object') {
+    return false;
+  }
+  const obj = params as { textDocument?: { uri?: unknown }; uri?: unknown };
+  const docUri = obj.textDocument?.uri;
+  if (typeof docUri === 'string' && docUri.startsWith('vscode-agent-host:')) {
+    return true;
+  }
+  if (typeof obj.uri === 'string' && obj.uri.startsWith('vscode-agent-host:')) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Tracks open VS Code document URIs per canonical `file://` path so multiple
  * VS Code URI variants pointing at the same local file never send duplicate
  * `textDocument/didOpen` or unmatched `textDocument/didClose` notifications to
@@ -473,6 +495,8 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideDefinition: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideDeclaration: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideTypeDefinition: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideImplementation: (doc, pos, token, next) =>
@@ -491,6 +515,8 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
           shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, opts, token) : undefined,
         provideDocumentRangeFormattingEdits: (doc, range, opts, token, next) =>
           shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, range, opts, token) : undefined,
+        provideDocumentRangesFormattingEdits: (doc, ranges, opts, token, next) =>
+          shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, ranges, opts, token) : undefined,
         provideOnTypeFormattingEdits: (doc, pos, ch, opts, token, next) =>
           shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, pos, ch, opts, token) : undefined,
         provideSelectionRanges: (doc, positions, token, next) =>
@@ -498,6 +524,32 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
         provideLinkedEditingRange: (doc, pos, token, next) =>
           shouldServeAuxiliaryFeatures(doc.uri) ? next(doc, pos, token) : undefined,
         provideDocumentHighlights: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        provideCodeLenses: (doc, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+        provideDocumentLinks: (doc, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+        provideDocumentColors: (doc, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+        provideInlayHints: (doc, viewPort, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, viewPort, token) : undefined,
+        provideInlineCompletionItems: (doc, pos, ctx, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, ctx, token) : undefined,
+        provideInlineValues: (doc, viewPort, ctx, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, viewPort, ctx, token) : undefined,
+        provideDocumentSemanticTokens: (doc, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, token) : undefined,
+        provideDocumentSemanticTokensEdits: (doc, previousResultId, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, previousResultId, token) : undefined,
+        provideDocumentRangeSemanticTokens: (doc, range, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, range, token) : undefined,
+        provideDiagnostics: (docOrUri, previousResultId, token, next) => {
+          const uri = 'uri' in docOrUri ? docOrUri.uri : docOrUri;
+          return isOurHostUri(uri) ? next(docOrUri, previousResultId, token) : undefined;
+        },
+        prepareCallHierarchy: (doc, pos, token, next) =>
+          isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        prepareTypeHierarchy: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideCodeActions: async (doc, range, ctx, token, next) => {
           if (!isOurHostUri(doc.uri)) {
@@ -510,6 +562,18 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
           isOurHostUri(doc.uri) ? next(doc, pos, newName, token) : undefined,
         prepareRename: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
+        sendRequest: (type, param, token, next) => {
+          if (hasBlockedAgentHostProtocolUri(param)) {
+            return Promise.resolve(null as never);
+          }
+          return next(type, param, token);
+        },
+        sendNotification: (type, next, params) => {
+          if (hasBlockedAgentHostProtocolUri(params)) {
+            return Promise.resolve();
+          }
+          return next(type, params);
+        },
       },
     };
 

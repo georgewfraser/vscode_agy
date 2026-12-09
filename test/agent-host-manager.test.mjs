@@ -114,6 +114,7 @@ const {
 const {
   OpenProtocolDocumentTracker,
   decodeAgentHostUriMeta,
+  hasBlockedAgentHostProtocolUri,
   isAgentHostWorkingTreeFileUri,
   isBuiltinTsServerActive,
   isTsgoActive,
@@ -440,6 +441,24 @@ test('TypeScript bridge filters git-blob/contentRef diff URIs and ref-counts ope
   assert.equal(tracker.isOpen(fsPath), false);
   // Extra didClose is ignored safely.
   assert.equal(tracker.recordClose(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts?_ah=file'), false);
+
+  // Transport guard blocks any un-rewritten vscode-agent-host: URI (e.g. git-blob diff inlayHint)
+  // while allowing normal file:// protocol URIs through.
+  assert.equal(
+    hasBlockedAgentHostProtocolUri({
+      textDocument: {
+        uri: 'vscode-agent-host://127.0.0.1__48732/Users/george/Documents/mother/api/src/layout.ts?_ah%3Dgitblob',
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    hasBlockedAgentHostProtocolUri({
+      textDocument: { uri: 'file:///Users/george/Documents/mother/api/src/layout.ts' },
+    }),
+    false,
+  );
+  assert.equal(hasBlockedAgentHostProtocolUri(undefined), false);
 });
 
 test('Agent Host seeds cached models on cold start, patches Throttler race, and suppresses Resource not found log spam', async () => {

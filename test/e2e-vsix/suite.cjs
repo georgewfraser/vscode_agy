@@ -942,7 +942,41 @@ function run() {
           new RegExp(path.basename(missingSentinel).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
           `Expected Resource not found probe not to spam agent-host.log:\n${logContent}`,
         );
-        console.log(`[e2e:5-health] PASS (pty=ok, treeSitter=ok, throttlerClean=ok, cachedModels=${cacheData.models.length})`);
+        // 5e. QuickDiffProvider serves HEAD baseline for modified working-tree files
+        // so open editors get native green/blue/red Git gutter & scrollbar change bars.
+        const appPath = path.join(repoDir, 'src', 'app.ts');
+        const expectedHeadContent = execFileSync('git', ['show', 'HEAD:src/app.ts'], {
+          cwd: repoDir,
+          encoding: 'utf8',
+        });
+        const remoteAppUri = toAgentHostFileUri(appPath, status.authority);
+        const origUri = await api.gitBridge.provideOriginalResource(remoteAppUri);
+        assert.ok(origUri, 'Expected QuickDiffProvider to return original HEAD URI for modified tracked file');
+        const headText = await api.gitBridge.provideTextDocumentContent(origUri);
+        assert.equal(headText, expectedHeadContent, 'Expected QuickDiff baseline content to match HEAD');
+
+        // 5f. Opening a read-only contentRef snapshot URI (same path as working-tree file, skipped by didOpen)
+        // and invoking Inlay Hints must NOT error or leak to tsserver.
+        const contentRefMeta = Buffer.from(JSON.stringify({ scheme: 'file', contentRef: true }), 'utf8')
+          .toString('base64')
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/g, '');
+        const contentRefUri = vscode.Uri.from({
+          scheme: 'vscode-agent-host',
+          authority: status.authority,
+          path: appPath,
+          query: `_ah=${contentRefMeta}`,
+        });
+        await vscode.workspace.openTextDocument(contentRefUri);
+        const hints = await vscode.commands.executeCommand(
+          'vscode.executeInlayHintProvider',
+          contentRefUri,
+          new vscode.Range(0, 0, 5, 0),
+        );
+        assert.ok(!hints || hints.length === 0, 'Expected no inlay hints from tsBridge on read-only snapshot URI');
+
+        console.log(`[e2e:5-health] PASS (pty=ok, treeSitter=ok, throttlerClean=ok, quickDiff=ok, gitBlobInlaySafe=ok, cachedModels=${cacheData.models.length})`);
       } finally {
         client.close();
       }
