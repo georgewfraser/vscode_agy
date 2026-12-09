@@ -33,6 +33,30 @@ export function computeAgentHostAuthority(address: string): string {
   return normalized.replaceAll(':', '__');
 }
 
+/**
+ * Resolves env vars so the detached Agent Host process (launched with VS Code's
+ * own Electron binary via `ELECTRON_RUN_AS_NODE=1`) can load VS Code's ABI-matched
+ * `node-pty` and `@vscode/tree-sitter-wasm` JS + `.wasm` assets from `appRoot`.
+ */
+export function resolveVSCodeRuntimeNodeModulesEnv(
+  appRoot: string | undefined,
+): Record<string, string> {
+  if (!appRoot) {
+    return {};
+  }
+  const env: Record<string, string> = {
+    ANTIGRAVITY_VSCODE_APP_ROOT: appRoot,
+  };
+  const unpackedDir = path.join(appRoot, 'node_modules.asar.unpacked');
+  const plainDir = path.join(appRoot, 'node_modules');
+  if (fs.existsSync(unpackedDir)) {
+    env.VSCODE_DEV_INJECT_NODE_MODULE_LOOKUP_PATH = unpackedDir;
+  } else if (fs.existsSync(plainDir)) {
+    env.VSCODE_DEV_INJECT_NODE_MODULE_LOOKUP_PATH = plainDir;
+  }
+  return env;
+}
+
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -283,6 +307,14 @@ export class AntigravityAgentHostManager implements vscode.Disposable {
     return this._status;
   }
 
+  get agentHostUserDataDir(): string {
+    return this._agentHostUserDataDir;
+  }
+
+  get agentHostLogPath(): string {
+    return this._agentHostLogPath;
+  }
+
   private get _storageDir(): string {
     return this._context.globalStorageUri.fsPath;
   }
@@ -518,8 +550,10 @@ export class AntigravityAgentHostManager implements vscode.Disposable {
     const sandbox = cfg.get<boolean>('sandbox', false);
     const dangerouslySkipPermissions = cfg.get<boolean>('dangerouslySkipPermissions', false);
 
+    const runtimeNodeModulesEnv = resolveVSCodeRuntimeNodeModulesEnv(vscode.env?.appRoot);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      ...runtimeNodeModulesEnv,
       ELECTRON_RUN_AS_NODE: '1',
       ...(cliExecutable ? { ANTIGRAVITY_CLI_EXECUTABLE: cliExecutable } : {}),
       ...(sandbox ? { ANTIGRAVITY_SANDBOX: '1' } : {}),

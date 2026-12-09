@@ -1,6 +1,12 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
+  decodeAgentHostUriMeta,
+  encodeBase64Url,
+  isAgentHostWorkingTreeFileUri,
+  type AgentHostUriMeta,
+} from './agentHostUriUtils';
+import {
   ExecuteCommandRequest,
   LanguageClient,
   type DynamicFeature,
@@ -92,12 +98,52 @@ interface BuiltinTypeScriptExtensionExports {
   getAPI?(version: number): BuiltinTypeScriptApiV0 | undefined;
 }
 
-function encodeBase64Url(str: string): string {
-  return Buffer.from(str, 'utf8')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+export {
+  decodeAgentHostUriMeta,
+  isAgentHostWorkingTreeFileUri,
+  type AgentHostUriMeta,
+};
+
+/**
+ * Tracks open VS Code document URIs per canonical `file://` path so multiple
+ * VS Code URI variants pointing at the same local file never send duplicate
+ * `textDocument/didOpen` or unmatched `textDocument/didClose` notifications to
+ * `typescript-language-server`.
+ */
+export class OpenProtocolDocumentTracker {
+  private readonly _openDocsByPath = new Map<string, Set<string>>();
+
+  recordOpen(fsPath: string, docUriString: string): boolean {
+    let set = this._openDocsByPath.get(fsPath);
+    if (!set) {
+      set = new Set<string>([docUriString]);
+      this._openDocsByPath.set(fsPath, set);
+      return true;
+    }
+    set.add(docUriString);
+    return false;
+  }
+
+  recordClose(fsPath: string, docUriString: string): boolean {
+    const set = this._openDocsByPath.get(fsPath);
+    if (!set || !set.delete(docUriString)) {
+      return false;
+    }
+    if (set.size === 0) {
+      this._openDocsByPath.delete(fsPath);
+      return true;
+    }
+    return false;
+  }
+
+  isOpen(fsPath: string): boolean {
+    const set = this._openDocsByPath.get(fsPath);
+    return Boolean(set && set.size > 0);
+  }
+
+  clear(): void {
+    this._openDocsByPath.clear();
+  }
 }
 
 const FILE_SCHEME_META_QUERY = `_ah=${encodeBase64Url(JSON.stringify({ scheme: 'file' }))}`;
@@ -239,6 +285,7 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
   private _authority: string | undefined;
   private _startPromise: Promise<void> | undefined;
   private readonly _uriCache = new Map<string, vscode.Uri>();
+  private readonly _openDocs = new OpenProtocolDocumentTracker();
   private _disposed = false;
 
   constructor(private readonly _output: vscode.LogOutputChannel) {}
@@ -283,6 +330,7 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
     this._client = undefined;
     this._authority = undefined;
     this._uriCache.clear();
+    this._openDocs.clear();
     delete process.env[TS_BRIDGE_AUTHORITY_ENV];
     await this._configureBuiltinTsDedupPlugin(false, '');
     if (client) {
@@ -331,7 +379,7 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
     const expectedAuthorityLower = authority.toLowerCase();
 
     const isOurHostUri = (uri: vscode.Uri): boolean =>
-      uri.scheme === 'vscode-agent-host' && uri.authority.toLowerCase() === expectedAuthorityLower;
+      isAgentHostWorkingTreeFileUri(uri, expectedAuthorityLower);
 
     const serverOptions: ServerOptions = {
       command: process.execPath,
@@ -387,15 +435,40 @@ export class AntigravityTypeScriptBridge implements vscode.Disposable {
         },
       },
       middleware: {
-        didOpen: (doc, next) => (isOurHostUri(doc.uri) ? next(doc) : Promise.resolve()),
-        didChange: (event, next) => (isOurHostUri(event.document.uri) ? next(event) : Promise.resolve()),
-        didClose: (doc, next) => {
+        didOpen: (doc, next) => {
           if (!isOurHostUri(doc.uri)) {
+            return Promise.resolve();
+          }
+          const fsPath = path.resolve(doc.uri.path);
+          if (!this._openDocs.recordOpen(fsPath, doc.uri.toString())) {
             return Promise.resolve();
           }
           return next(doc);
         },
-        didSave: (doc, next) => (isOurHostUri(doc.uri) ? next(doc) : Promise.resolve()),
+        didChange: (event, next) => {
+          if (!isOurHostUri(event.document.uri)) {
+            return Promise.resolve();
+          }
+          const fsPath = path.resolve(event.document.uri.path);
+          return this._openDocs.isOpen(fsPath) ? next(event) : Promise.resolve();
+        },
+        didClose: (doc, next) => {
+          if (!isOurHostUri(doc.uri)) {
+            return Promise.resolve();
+          }
+          const fsPath = path.resolve(doc.uri.path);
+          if (!this._openDocs.recordClose(fsPath, doc.uri.toString())) {
+            return Promise.resolve();
+          }
+          return next(doc);
+        },
+        didSave: (doc, next) => {
+          if (!isOurHostUri(doc.uri)) {
+            return Promise.resolve();
+          }
+          const fsPath = path.resolve(doc.uri.path);
+          return this._openDocs.isOpen(fsPath) ? next(doc) : Promise.resolve();
+        },
         provideHover: (doc, pos, token, next) =>
           isOurHostUri(doc.uri) ? next(doc, pos, token) : undefined,
         provideDefinition: (doc, pos, token, next) =>

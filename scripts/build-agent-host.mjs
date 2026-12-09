@@ -209,6 +209,11 @@ function makeLogger() {
     },
     error(msg) {
       if (typeof msg === 'string') {
+        // VS Code's ProtocolServer logs routine 404 probes for optional customization files
+        // (.vscode/tasks.json, .claude, .cursorrules, .mcp.json, etc.) at error level.
+        if (msg.includes('[ProtocolServer]') && msg.includes('Resource not found:')) {
+          return;
+        }
         process.stderr.write('[error] ' + msg + '\\n');
       }
     },
@@ -261,6 +266,68 @@ export async function subscribe(dir, cb) {
 export default { subscribe };
 `;
 
+const HOST_APP_PACKAGE_LOADER = `
+import * as __path from 'node:path';
+import { createRequire as __createHostRequire } from 'node:module';
+
+function __loadFromHostApp(pkgName) {
+  const req = __createHostRequire(import.meta.url);
+  const candidates = [];
+  const appRoot = process.env.ANTIGRAVITY_VSCODE_APP_ROOT;
+  if (appRoot) {
+    candidates.push(
+      __path.join(appRoot, 'node_modules.asar', pkgName),
+      __path.join(appRoot, 'node_modules', pkgName),
+      __path.join(appRoot, 'node_modules.asar.unpacked', pkgName),
+    );
+  }
+  const injected = process.env.VSCODE_DEV_INJECT_NODE_MODULE_LOOKUP_PATH;
+  if (injected) {
+    candidates.push(
+      __path.join(__path.dirname(injected), 'node_modules.asar', pkgName),
+      __path.join(injected, pkgName),
+    );
+  }
+  candidates.push(pkgName);
+  let lastErr;
+  for (const candidate of candidates) {
+    try {
+      return req(candidate);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error(\`Cannot find package '\${pkgName}'\`);
+}
+`;
+
+const NODE_PTY_SHIM = `
+${HOST_APP_PACKAGE_LOADER}
+const mod = __loadFromHostApp('node-pty');
+export const spawn = mod.spawn;
+export const fork = mod.fork;
+export const createTerminal = mod.createTerminal;
+export const open = mod.open;
+export const native = mod.native;
+export default mod;
+`;
+
+const TREE_SITTER_WASM_SHIM = `
+${HOST_APP_PACKAGE_LOADER}
+const mod = __loadFromHostApp('@vscode/tree-sitter-wasm');
+export const Parser = mod.Parser;
+export const Language = mod.Language;
+export const Query = mod.Query;
+export const Tree = mod.Tree;
+export const Node = mod.Node;
+export const TreeCursor = mod.TreeCursor;
+export const LookaheadIterator = mod.LookaheadIterator;
+export const CaptureQuantifier = mod.CaptureQuantifier;
+export const LANGUAGE_VERSION = mod.LANGUAGE_VERSION;
+export const MIN_COMPATIBLE_VERSION = mod.MIN_COMPATIBLE_VERSION;
+export default mod;
+`;
+
 const VIRTUAL_SHIMS = new Map([
   ['@vscode/sqlite3', SQLITE3_SHIM],
   ['@vscode/fs-copyfile', FS_COPYFILE_SHIM],
@@ -269,6 +336,8 @@ const VIRTUAL_SHIMS = new Map([
   ['@microsoft/copilot-sdk', COPILOT_SDK_SHIM],
   ['@vscode/spdlog', SPDLOG_SHIM],
   ['@parcel/watcher', PARCEL_WATCHER_SHIM],
+  ['node-pty', NODE_PTY_SHIM],
+  ['@vscode/tree-sitter-wasm', TREE_SITTER_WASM_SHIM],
 ]);
 
 const OPTIONAL_EXTERNALS = [
@@ -279,13 +348,11 @@ const OPTIONAL_EXTERNALS = [
   '@microsoft/1ds-post-js',
   '@vscode/deviceid',
   '@vscode/ripgrep-universal',
-  '@vscode/tree-sitter-wasm',
   '@vscode/windows-registry',
   'http-proxy-agent',
   'https-proxy-agent',
   'kerberos',
   'libsodium-wrappers',
-  'node-pty',
   'electron',
   'zod',
 ];
@@ -293,14 +360,52 @@ const OPTIONAL_EXTERNALS = [
 const shimsPlugin = {
   name: 'antigravity-agent-host-shims',
   setup(build) {
-    build.onResolve({ filter: /^(@vscode\/(sqlite3|fs-copyfile|proxy-agent|copilot-api|spdlog)|@microsoft\/copilot-sdk|@parcel\/watcher)$/ }, (args) => ({
-      path: args.path,
-      namespace: 'agy-shim',
-    }));
+    build.onResolve(
+      { filter: /^(@vscode\/(sqlite3|fs-copyfile|proxy-agent|copilot-api|spdlog|tree-sitter-wasm)|@microsoft\/copilot-sdk|@parcel\/watcher|node-pty)$/ },
+      (args) => ({
+        path: args.path,
+        namespace: 'agy-shim',
+      }),
+    );
     build.onLoad({ filter: /.*/, namespace: 'agy-shim' }, (args) => ({
       contents: VIRTUAL_SHIMS.get(args.path) ?? 'export default {};',
       loader: 'js',
     }));
+  },
+};
+
+/**
+ * Patches an upstream VS Code `Throttler.queue` re-entrancy race in `vs/base/common/async.ts`
+ * without editing upstream VS Code source: `onComplete` called `this.queue(this.queuedPromiseFactory!)`
+ * before clearing `this.queuedPromiseFactory = null`, which clobbered the factory whenever
+ * another task acquired `activePromise` before `onComplete` ran, causing unhandled
+ * `TypeError: promiseFactory is not a function` rejections.
+ */
+const throttlerPatchPlugin = {
+  name: 'antigravity-throttler-race-patch',
+  setup(build) {
+    build.onLoad({ filter: /[\\/]vs[\\/]base[\\/]common[\\/]async\.ts$/ }, async (args) => {
+      const source = await fs.promises.readFile(args.path, 'utf8');
+      const target = /const result = this\.queue\(this\.queuedPromiseFactory!\);\s*this\.queuedPromiseFactory = null;/;
+      if (target.test(source)) {
+        const patched = source.replace(
+          target,
+          [
+            'const queuedFactory = this.queuedPromiseFactory;',
+            '\t\t\t\t\tthis.queuedPromiseFactory = null;',
+            '\t\t\t\t\tif (!queuedFactory) {',
+            '\t\t\t\t\t\treturn;',
+            '\t\t\t\t\t}',
+            '\t\t\t\t\tconst result = this.queue(queuedFactory);',
+          ].join('\n'),
+        );
+        return { contents: patched, loader: 'ts' };
+      }
+      if (!source.includes('const queuedFactory = this.queuedPromiseFactory')) {
+        throw new Error(`Expected Throttler.queue pattern not found in ${args.path}`);
+      }
+      return { contents: source, loader: 'ts' };
+    });
   },
 };
 
@@ -340,7 +445,7 @@ async function buildAll() {
     },
     nodePaths: [path.join(repoRoot, 'node_modules')],
     external: OPTIONAL_EXTERNALS,
-    plugins: [shimsPlugin],
+    plugins: [shimsPlugin, throttlerPatchPlugin],
     banner,
     logLevel: 'info',
   };

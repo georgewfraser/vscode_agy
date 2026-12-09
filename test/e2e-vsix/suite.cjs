@@ -840,6 +840,82 @@ function run() {
         client.close();
       }
     });
+
+    it('5. Runtime health: remote terminal (node-pty), tree-sitter auto-approver, zero Throttler rejections, model cache, and silent 404 probes', async function () {
+      const status = api.getStatus();
+      assert.equal(status.running, true);
+
+      const client = await AhpClient.connect(status.address, status.connectionToken);
+      const terminalUri = `ahp-terminal:/e2e-pty-${Date.now()}`;
+      try {
+        await client.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-health-client' });
+
+        // 5a. Remote terminal creation must succeed using VS Code Insiders' bundled node-pty.
+        await client.request('createTerminal', {
+          channel: terminalUri,
+          claim: { kind: 'client', clientId: 'e2e-health-client' },
+          name: 'E2E PTY Health Check',
+          cwd: vscode.Uri.file(repoDir).toString(),
+          cols: 80,
+          rows: 24,
+        });
+        await client.request('disposeTerminal', { channel: terminalUri });
+
+        // 5b. Routine missing-file probe must return -32008 without spamming agent-host.log.
+        const missingSentinel = path.join(repoDir, '.vscode', `missing-probe-${Date.now()}.json`);
+        let probeErr;
+        try {
+          await client.request('resourceResolve', {
+            channel: 'ahp-root://',
+            uri: vscode.Uri.file(missingSentinel).toString(),
+          });
+        } catch (err) {
+          probeErr = err;
+        }
+        assert.ok(probeErr, 'Expected resourceResolve for missing file to fail with Resource not found');
+
+        // 5c. Model catalog cache must be written on disk after live discovery.
+        const modelCachePath = path.join(api.manager.agentHostUserDataDir, 'antigravity-model-cache.json');
+        const cacheData = await waitFor(() => {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(modelCachePath, 'utf8'));
+            return parsed?.version === 1 && Array.isArray(parsed.models) && parsed.models.length > 0
+              ? parsed
+              : undefined;
+          } catch {
+            return undefined;
+          }
+        }, 15_000, 250);
+        assert.ok(cacheData, `Expected model cache at ${modelCachePath}`);
+
+        // 5d. Inspect agent-host.log for zero tree-sitter warnings, zero node-pty errors,
+        // zero Throttler unhandled rejections, and zero suppressed 404 probe noise.
+        const logContent = fs.readFileSync(api.manager.agentHostLogPath, 'utf8');
+        assert.doesNotMatch(
+          logContent,
+          /Cannot find package '@vscode\/tree-sitter-wasm'|Failed to initialize tree-sitter/,
+          `Expected tree-sitter WASM to initialize cleanly in Insiders:\n${logContent}`,
+        );
+        assert.doesNotMatch(
+          logContent,
+          /Cannot find package 'node-pty'/,
+          `Expected node-pty to load cleanly in Insiders:\n${logContent}`,
+        );
+        assert.doesNotMatch(
+          logContent,
+          /promiseFactory is not a function/,
+          `Expected zero Throttler.queue unhandled rejections:\n${logContent}`,
+        );
+        assert.doesNotMatch(
+          logContent,
+          new RegExp(path.basename(missingSentinel).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+          `Expected Resource not found probe not to spam agent-host.log:\n${logContent}`,
+        );
+        console.log(`[e2e:5-health] PASS (pty=ok, treeSitter=ok, throttlerClean=ok, cachedModels=${cacheData.models.length})`);
+      } finally {
+        client.close();
+      }
+    });
   });
 
   return new Promise((resolve, reject) => {

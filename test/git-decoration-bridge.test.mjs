@@ -288,6 +288,23 @@ test('AntigravityGitDecorationBridge decorates real git repo files, folders, unt
     );
     assert.equal(nowModDec?.badge, 'M');
     assert.equal(nowModDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+
+    // Read-only git-blob diff snapshot URI on our authority must NOT be decorated as working-tree modified
+    const gitBlobMeta = Buffer.from(JSON.stringify({ scheme: 'git-blob', query: '{"ref":"HEAD"}' }), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    const gitBlobDec = await bridge.provideFileDecoration(
+      {
+        scheme: 'vscode-agent-host',
+        authority,
+        path: path.join(dir, 'api_rebuild', 'src', 'cache.ts'),
+        query: `_ah=${gitBlobMeta}`,
+      },
+      token,
+    );
+    assert.equal(gitBlobDec, undefined, 'Expected git-blob diff snapshot URI to be ignored');
   } finally {
     bridge.dispose();
     fs.rmSync(dir, { recursive: true, force: true });

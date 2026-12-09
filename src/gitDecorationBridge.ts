@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
+import { isAgentHostWorkingTreeFileUri } from './agentHostUriUtils';
 
 const execFileAsync = promisify(execFile);
 
@@ -576,8 +577,7 @@ export class AntigravityGitDecorationBridge implements vscode.FileDecorationProv
   private _isOurHostUri(uri: vscode.Uri): boolean {
     return (
       Boolean(this._authorityLower) &&
-      uri.scheme === 'vscode-agent-host' &&
-      uri.authority.toLowerCase() === this._authorityLower
+      isAgentHostWorkingTreeFileUri(uri, this._authorityLower!)
     );
   }
 

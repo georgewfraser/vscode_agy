@@ -97,11 +97,16 @@ const {
   acquireStartupLock,
   canConnectTcp,
   isPidAlive,
+  resolveVSCodeRuntimeNodeModulesEnv,
   waitForPidExit,
 } = require(path.join(repoRoot, 'out', 'agentHostManager.js'));
-const { isTsgoActive, isBuiltinTsServerActive } = require(
-  path.join(repoRoot, 'out', 'typescriptBridge.js'),
-);
+const {
+  OpenProtocolDocumentTracker,
+  decodeAgentHostUriMeta,
+  isAgentHostWorkingTreeFileUri,
+  isBuiltinTsServerActive,
+  isTsgoActive,
+} = require(path.join(repoRoot, 'out', 'typescriptBridge.js'));
 
 function createMockContext(globalStorageDir) {
   return {
@@ -539,4 +544,176 @@ test('TypeScript bridge treats built-in tsserver as inactive when TypeScript 7 (
   mockTsConfig = { unified: false, legacy: true };
   assert.equal(isTsgoActive(), false);
   assert.equal(isBuiltinTsServerActive(), true);
+});
+
+test('resolveVSCodeRuntimeNodeModulesEnv resolves unpacked and plain node_modules from appRoot', () => {
+  assert.deepEqual(resolveVSCodeRuntimeNodeModulesEnv(undefined), {});
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-approot-'));
+  try {
+    const plainDir = path.join(tmpRoot, 'node_modules');
+    fs.mkdirSync(plainDir, { recursive: true });
+    assert.deepEqual(resolveVSCodeRuntimeNodeModulesEnv(tmpRoot), {
+      ANTIGRAVITY_VSCODE_APP_ROOT: tmpRoot,
+      VSCODE_DEV_INJECT_NODE_MODULE_LOOKUP_PATH: plainDir,
+    });
+
+    const unpackedDir = path.join(tmpRoot, 'node_modules.asar.unpacked');
+    fs.mkdirSync(unpackedDir, { recursive: true });
+    assert.deepEqual(resolveVSCodeRuntimeNodeModulesEnv(tmpRoot), {
+      ANTIGRAVITY_VSCODE_APP_ROOT: tmpRoot,
+      VSCODE_DEV_INJECT_NODE_MODULE_LOOKUP_PATH: unpackedDir,
+    });
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('TypeScript bridge filters git-blob/contentRef diff URIs and ref-counts open file paths', () => {
+  const b64 = (obj) =>
+    Buffer.from(JSON.stringify(obj), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+
+  const auth = '127.0.0.1__48732';
+  const fileUri = {
+    scheme: 'vscode-agent-host',
+    authority: auth,
+    query: `_ah=${b64({ scheme: 'file' })}`,
+  };
+  const bareUri = { scheme: 'vscode-agent-host', authority: auth, query: '' };
+  const gitBlobUri = {
+    scheme: 'vscode-agent-host',
+    authority: auth,
+    query: `_ah=${b64({ scheme: 'git-blob', query: '{"ref":"HEAD"}' })}`,
+  };
+  const contentRefUri = {
+    scheme: 'vscode-agent-host',
+    authority: auth,
+    query: `_ah=${b64({ scheme: 'file', contentRef: true })}`,
+  };
+  const corruptUri = { scheme: 'vscode-agent-host', authority: auth, query: '_ah=%%%not-json%%%' };
+  const otherAuthUri = {
+    scheme: 'vscode-agent-host',
+    authority: 'other-host__1234',
+    query: `_ah=${b64({ scheme: 'file' })}`,
+  };
+
+  assert.equal(decodeAgentHostUriMeta(gitBlobUri)?.scheme, 'git-blob');
+  assert.equal(isAgentHostWorkingTreeFileUri(fileUri, auth), true);
+  assert.equal(isAgentHostWorkingTreeFileUri(bareUri, auth), true);
+  assert.equal(isAgentHostWorkingTreeFileUri(gitBlobUri, auth), false);
+  assert.equal(isAgentHostWorkingTreeFileUri(contentRefUri, auth), false);
+  assert.equal(isAgentHostWorkingTreeFileUri(corruptUri, auth), false);
+  assert.equal(isAgentHostWorkingTreeFileUri(otherAuthUri, auth), false);
+
+  const tracker = new OpenProtocolDocumentTracker();
+  const fsPath = '/tmp/repo/src/component.ts';
+  // First open forwards didOpen.
+  assert.equal(tracker.recordOpen(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts?_ah=file'), true);
+  // Second open (duplicate or alternate query variant) must NOT re-send didOpen.
+  assert.equal(tracker.recordOpen(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts'), false);
+  assert.equal(tracker.isOpen(fsPath), true);
+  // Closing one variant while another remains open must NOT send didClose.
+  assert.equal(tracker.recordClose(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts'), false);
+  assert.equal(tracker.isOpen(fsPath), true);
+  // Closing the last variant forwards didClose once.
+  assert.equal(tracker.recordClose(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts?_ah=file'), true);
+  assert.equal(tracker.isOpen(fsPath), false);
+  // Extra didClose is ignored safely.
+  assert.equal(tracker.recordClose(fsPath, 'vscode-agent-host://127.0.0.1__48732/tmp/repo/src/component.ts?_ah=file'), false);
+});
+
+test('Agent Host seeds cached models on cold start, patches Throttler race, and suppresses Resource not found log spam', async () => {
+  const bundleSrc = fs.readFileSync(serverEntryPoint, 'utf8');
+  assert.ok(
+    bundleSrc.includes('const queuedFactory = this.queuedPromiseFactory;'),
+    'Expected esbuild bundle to include patched Throttler.queue',
+  );
+
+  const tmpStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cache-log-'));
+  const userDataDir = path.join(tmpStorage, 'agent-host-data');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(userDataDir, 'antigravity-model-cache.json'),
+    JSON.stringify({
+      version: 1,
+      updatedAt: Date.now(),
+      currentModelId: 'gemini-4-carbon-medium',
+      models: [
+        { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
+        { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+        { modelId: 'claude-sonnet-4-medium', name: 'Claude Sonnet 4 (Medium)' },
+      ],
+      modes: [
+        { id: 'default', name: 'Default' },
+        { id: 'auto', name: 'Auto' },
+        { id: 'plan', name: 'Plan' },
+      ],
+      currentModeId: 'auto',
+    }),
+  );
+
+  configuredPort = await getFreePort();
+  const mgr = new AntigravityAgentHostManager(createMockContext(tmpStorage), createMockOutput([]));
+  try {
+    const status = await mgr.start();
+    assert.equal(status.running, true);
+
+    // Connect over AHP and probe a missing resource + check initialized models immediately.
+    const ws = new WebSocket(`ws://${status.address}?tkn=${encodeURIComponent(status.connectionToken)}`);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true });
+      ws.addEventListener('error', reject, { once: true });
+    });
+
+    const rpc = (id, method, params) =>
+      new Promise((resolve) => {
+        const onMsg = (ev) => {
+          const msg = JSON.parse(String(ev.data));
+          if (msg.id === id) {
+            ws.removeEventListener('message', onMsg);
+            resolve(msg);
+          }
+        };
+        ws.addEventListener('message', onMsg);
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      });
+
+    try {
+      await rpc(1, 'initialize', { protocolVersions: ['1.1.0'], clientId: 'unit-cache-client' });
+      const missingResp = await rpc(2, 'resourceResolve', {
+        channel: 'ahp-root://',
+        uri: `file://${path.join(tmpStorage, 'definitely-missing-probe.json')}`,
+      });
+      assert.equal(missingResp.error?.code, -32008, 'Expected -32008 Resource not found response');
+    } finally {
+      ws.close();
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+    const logContent = fs.readFileSync(mgr.agentHostLogPath, 'utf8');
+    assert.match(
+      logContent,
+      /\[Antigravity\] Seeded 2 cached models \(default=gemini-4-carbon-medium\)/,
+      `Expected cached model seed log, got:\n${logContent}`,
+    );
+    assert.doesNotMatch(
+      logContent,
+      /promiseFactory is not a function/,
+      `Expected zero Throttler unhandled rejections, got:\n${logContent}`,
+    );
+    assert.doesNotMatch(
+      logContent,
+      /definitely-missing-probe\.json/,
+      `Expected Resource not found probe to be suppressed from agent-host.log, got:\n${logContent}`,
+    );
+  } finally {
+    const pid = mgr.status.pid;
+    mgr.dispose();
+    if (pid) await waitForPidExit(pid, 5_000);
+    fs.rmSync(tmpStorage, { recursive: true, force: true });
+  }
 });
