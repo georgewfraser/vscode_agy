@@ -654,13 +654,16 @@ function run() {
         assert.ok(chatUri, 'Expected chatUri for steering session');
         await client.request('subscribe', { channel: chatUri });
 
+        const initialTurnId = `steer-turn-${Date.now()}`;
         let sawActivity = false;
         let steeringSent = false;
-        let steeringRemoved = false;
-        let turnDone = false;
+        let initialTurnCompleted = false;
+        let steeredTurnId = null;
+        let steeredTurnMessageText = null;
+        let steeredTurnDone = false;
         let turnCancelled = false;
         let turnError = null;
-        let streamedText = '';
+        let steeredStreamedText = '';
         let clientSeq = 1;
 
         client.onNotification((method, params) => {
@@ -674,19 +677,26 @@ function run() {
           ) {
             sawActivity = true;
           }
-          if (a.type === 'chat/delta' && typeof a.content === 'string') {
-            streamedText += a.content;
-          } else if (a.type === 'chat/pendingMessageRemoved' && a.kind === 'steering' && a.id === steerId) {
-            steeringRemoved = true;
-            console.log(`[e2e:3-steering] Steering message consumed (id=${steerId})`);
+          if (a.type === 'chat/turnStarted' && a.queuedMessageId === steerId) {
+            steeredTurnId = a.turnId;
+            steeredTurnMessageText = a.message?.text ?? '';
+            console.log(`[e2e:3-steering] Steering promoted to visible turn (turnId=${steeredTurnId}, queuedMessageId=${steerId})`);
+          } else if (a.type === 'chat/delta' && typeof a.content === 'string') {
+            if (steeredTurnId && a.turnId === steeredTurnId) {
+              steeredStreamedText += a.content;
+            }
           } else if (a.type === 'chat/turnComplete') {
-            turnDone = true;
+            if (a.turnId === initialTurnId) {
+              initialTurnCompleted = true;
+            } else if (steeredTurnId && a.turnId === steeredTurnId) {
+              steeredTurnDone = true;
+            }
           } else if (a.type === 'chat/turnCancelled') {
             turnCancelled = true;
-            turnDone = true;
+            steeredTurnDone = true;
           } else if (a.type === 'chat/error') {
             turnError = JSON.stringify(a.part ?? a);
-            turnDone = true;
+            steeredTurnDone = true;
           }
         });
 
@@ -696,7 +706,7 @@ function run() {
           clientSeq: clientSeq++,
           action: {
             type: 'chat/turnStarted',
-            turnId: `steer-turn-${Date.now()}`,
+            turnId: initialTurnId,
             startedAt: new Date().toISOString(),
             message: {
               origin: { kind: 'user' },
@@ -710,6 +720,7 @@ function run() {
         assert.ok(active, 'Expected initial turn to start streaming/calling tools before steering');
 
         steeringSent = true;
+        const steerPrompt = `STOP everything you were doing immediately. Do NOT write any architectural review or run any more tools. Reply with ONLY this exact token: ${steerMarker}`;
         await client.request('dispatchAction', {
           channel: chatUri,
           clientSeq: clientSeq++,
@@ -719,23 +730,39 @@ function run() {
             id: steerId,
             message: {
               origin: { kind: 'user' },
-              text: `STOP everything you were doing immediately. Do NOT write any architectural review or run any more tools. Reply with ONLY this exact token: ${steerMarker}`,
+              text: steerPrompt,
             },
           },
         });
         console.log(`[e2e:3-steering] Dispatched mid-turn steering message (id=${steerId})`);
 
-        const finished = await waitFor(() => (turnDone ? true : undefined), 90_000, 250);
+        const finished = await waitFor(() => (steeredTurnDone ? true : undefined), 90_000, 250);
         assert.ok(finished, 'Timed out waiting for steered turn to complete');
         assert.equal(steeringSent, true);
         assert.equal(turnError, null, `Steered turn errored: ${turnError}`);
         assert.equal(turnCancelled, false, 'Steered turn should complete cleanly after redirection, not cancel');
-        assert.equal(steeringRemoved, true, 'Expected steering_consumed -> chat/pendingMessageRemoved');
+        assert.equal(initialTurnCompleted, true, 'Expected superseded initial turn to complete cleanly before steered turn');
+        assert.ok(steeredTurnId && steeredTurnId !== initialTurnId, 'Expected steering message to promote into its own new turnId');
+        assert.equal(steeredTurnMessageText, steerPrompt, 'Expected promoted steered turn to carry the user message bubble text');
         assert.ok(
-          streamedText.includes(steerMarker),
-          `Expected steered turn output to contain ${steerMarker}, got: ${JSON.stringify(streamedText)}`,
+          steeredStreamedText.includes(steerMarker),
+          `Expected steered turn output to contain ${steerMarker}, got: ${JSON.stringify(steeredStreamedText)}`,
         );
-        console.log(`[e2e:3-steering] PASS (steeringConsumed=true, marker=${steerMarker}, outputPreview=${JSON.stringify(streamedText.slice(-120).trim())})`);
+
+        // Verify live chat snapshot retains BOTH turns (initial + steered user message bubble) with zero lingering steering badge.
+        const finalSnap = await client.request('subscribe', { channel: chatUri });
+        const finalState = finalSnap?.snapshot?.state;
+        assert.equal(finalState?.steeringMessage, undefined, 'Expected steeringMessage badge cleared after promotion');
+        assert.ok(
+          (finalState?.turns?.length ?? 0) >= 2,
+          `Expected >= 2 visible turns in chat state (initial + steered), got ${finalState?.turns?.length}`,
+        );
+        assert.equal(
+          finalState.turns[finalState.turns.length - 1]?.message?.text,
+          steerPrompt,
+          'Expected steered user message to remain visible as a completed turn in chat state',
+        );
+        console.log(`[e2e:3-steering] PASS (promotedTurnId=${steeredTurnId}, visibleTurns=${finalState.turns.length}, marker=${steerMarker}, outputPreview=${JSON.stringify(steeredStreamedText.slice(-120).trim())})`);
       } finally {
         client.close();
       }
