@@ -75,6 +75,17 @@ const mockVscode = {
       };
     },
   },
+  TabInputText: class TabInputText {
+    constructor(uri) {
+      this.uri = uri;
+    }
+  },
+  TabInputTextDiff: class TabInputTextDiff {
+    constructor(original, modified) {
+      this.original = original;
+      this.modified = modified;
+    }
+  },
   chat: {
     registerRemoteAgentHost(opts) {
       const entry = { ...opts, disposed: false };
@@ -119,6 +130,7 @@ const {
   isBuiltinTsServerActive,
   isTsgoActive,
 } = require(path.join(repoRoot, 'out', 'typescriptBridge.js'));
+const { startStartupTabRecovery } = require(path.join(repoRoot, 'out', 'startupTabRecovery.js'));
 
 function createMockContext(globalStorageDir) {
   return {
@@ -550,5 +562,143 @@ test('Agent Host seeds cached models on cold start, patches Throttler race, and 
     mgr.dispose();
     if (pid) await waitForPidExit(pid, 5_000);
     fs.rmSync(tmpStorage, { recursive: true, force: true });
+  }
+});
+
+test('startStartupTabRecovery reopens raced active vscode-agent-host tabs once connected and skips visible/missing/foreign tabs', async () => {
+  const authority = '127.0.0.1__48732';
+  const makeUri = (scheme, auth, p) => ({
+    scheme,
+    authority: auth,
+    path: p,
+    toString() {
+      return `${scheme}://${auth}${p}`;
+    },
+  });
+
+  const racedUri = makeUri('vscode-agent-host', authority, '/repo/root_context.ts');
+  const visibleUri = makeUri('vscode-agent-host', authority, '/repo/already_open.ts');
+  const missingUri = makeUri('vscode-agent-host', authority, '/repo/deleted.ts');
+  const foreignUri = makeUri('vscode-agent-host', '127.0.0.1__99999', '/repo/other.ts');
+  const diffOrigUri = makeUri('git-blob', authority, '/repo/diff.ts');
+  const diffModUri = makeUri('vscode-agent-host', authority, '/repo/diff.ts');
+
+  let tabGroups = [
+    {
+      viewColumn: 1,
+      isActive: true,
+      tabs: [
+        { isActive: true, isPreview: false, label: 'root_context.ts', input: new mockVscode.TabInputText(racedUri) },
+        { isActive: false, isPreview: false, label: 'inactive.ts', input: new mockVscode.TabInputText(makeUri('vscode-agent-host', authority, '/repo/inactive.ts')) },
+      ],
+    },
+    {
+      viewColumn: 2,
+      isActive: false,
+      tabs: [
+        { isActive: true, isPreview: true, label: 'already_open.ts', input: new mockVscode.TabInputText(visibleUri) },
+      ],
+    },
+    {
+      viewColumn: 3,
+      isActive: false,
+      tabs: [
+        { isActive: true, isPreview: false, label: 'deleted.ts', input: new mockVscode.TabInputText(missingUri) },
+      ],
+    },
+    {
+      viewColumn: 4,
+      isActive: false,
+      tabs: [
+        { isActive: true, isPreview: false, label: 'other.ts', input: new mockVscode.TabInputText(foreignUri) },
+      ],
+    },
+  ];
+
+  const visible = new Set([visibleUri.toString()]);
+  let racedStatCalls = 0;
+  const reopenedText = [];
+  const reopenedDiff = [];
+  let tabChangeListener;
+
+  const recovery = startStartupTabRecovery(authority, {
+    getTabGroups: () => tabGroups,
+    getVisibleTextEditorUris: () => [...visible],
+    statUri: async (uri) => {
+      if (uri.toString() === racedUri.toString()) {
+        racedStatCalls++;
+        if (racedStatCalls < 3) {
+          throw Object.assign(new Error(`No connection for authority: ${authority}`), { code: 'Unavailable' });
+        }
+        return { type: 1 };
+      }
+      if (uri.toString() === missingUri.toString()) {
+        throw Object.assign(new Error('File not found'), { code: 'FileNotFound' });
+      }
+      return { type: 1 };
+    },
+    reopenTextTab: async (uri, options) => {
+      reopenedText.push({ uri: uri.toString(), options });
+      visible.add(uri.toString());
+    },
+    reopenDiffTab: async (orig, mod, label, options) => {
+      reopenedDiff.push({ orig: orig.toString(), mod: mod.toString(), label, options });
+      visible.add(orig.toString());
+      visible.add(mod.toString());
+    },
+    onDidChangeTabs: (listener) => {
+      tabChangeListener = listener;
+      return { dispose() {} };
+    },
+    pollIntervalMs: 15,
+    settleDelayMs: 20,
+    maxWaitMs: 2_000,
+    watchWindowMs: 2_000,
+  });
+
+  try {
+    // Wait for initial raced tab to recover after authority becomes available.
+    const deadline = Date.now() + 1_500;
+    while (reopenedText.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(racedStatCalls, 3, 'Expected stat to retry while authority was unavailable');
+    assert.equal(reopenedText.length, 1, 'Expected only the raced active text tab to be reopened');
+    assert.deepEqual(reopenedText[0], {
+      uri: racedUri.toString(),
+      options: { viewColumn: 1, preview: false, preserveFocus: false },
+    });
+
+    // Simulate a late-arriving diff tab during the startup watch window.
+    tabGroups = [
+      ...tabGroups,
+      {
+        viewColumn: 5,
+        isActive: false,
+        tabs: [
+          { isActive: true, isPreview: true, label: 'diff.ts (Working Tree)', input: new mockVscode.TabInputTextDiff(diffOrigUri, diffModUri) },
+        ],
+      },
+    ];
+    tabChangeListener();
+    const diffDeadline = Date.now() + 1_500;
+    while (reopenedDiff.length === 0 && Date.now() < diffDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(reopenedDiff.length, 1, 'Expected late raced diff tab to be reopened');
+    assert.deepEqual(reopenedDiff[0], {
+      orig: diffOrigUri.toString(),
+      mod: diffModUri.toString(),
+      label: 'diff.ts (Working Tree)',
+      options: { viewColumn: 5, preview: true, preserveFocus: true },
+    });
+
+    // Re-triggering tab change must NOT reopen already-attempted tabs a second time.
+    tabChangeListener();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(reopenedText.length, 1);
+    assert.equal(reopenedDiff.length, 1);
+  } finally {
+    recovery.dispose();
   }
 });

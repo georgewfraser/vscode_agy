@@ -71,6 +71,7 @@ try {
 		run(process.execPath, [
 			join(root, 'node_modules/@vscode/vsce/vsce'),
 			'package',
+			'--allow-star-activation',
 			'--allow-missing-repository',
 			'--skip-license',
 			'--no-rewrite-relative-links',

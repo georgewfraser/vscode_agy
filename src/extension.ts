@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import { AntigravityAgentHostManager, type AgentHostStatus } from './agentHostManager';
 import { AntigravityGitDecorationBridge } from './gitDecorationBridge';
+import { startStartupTabRecovery } from './startupTabRecovery';
 import { AntigravityTypeScriptBridge } from './typescriptBridge';
 
 export interface AntigravityExtensionApi {
@@ -33,9 +34,26 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
   const tsBridge = new AntigravityTypeScriptBridge(output);
   const gitBridge = new AntigravityGitDecorationBridge(output);
 
+  let startupTabRecovery: vscode.Disposable | undefined;
+
+  const beginTabRecovery = (authority: string): void => {
+    startupTabRecovery?.dispose();
+    startupTabRecovery = startStartupTabRecovery(authority, {
+      getTabGroups: () => vscode.window.tabGroups.all,
+      getVisibleTextEditorUris: () => vscode.window.visibleTextEditors.map((e) => e.document.uri.toString()),
+      statUri: (uri) => Promise.resolve(vscode.workspace.fs.stat(uri)),
+      reopenTextTab: (uri, options) => Promise.resolve(vscode.commands.executeCommand('vscode.open', uri, options)),
+      reopenDiffTab: (original, modified, label, options) =>
+        Promise.resolve(vscode.commands.executeCommand('vscode.diff', original, modified, label, options)),
+      onDidChangeTabs: (listener) => vscode.window.tabGroups.onDidChangeTabs(() => listener()),
+      log: (line) => output.appendLine(line),
+    });
+  };
+
   const startAll = async (): Promise<AgentHostStatus> => {
     const status = await manager.start();
     if (status.running && status.authority) {
+      beginTabRecovery(status.authority);
       gitBridge.start(status.authority);
       try {
         await tsBridge.start(status.authority);
@@ -56,6 +74,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
 
   context.subscriptions.push(
     output,
+    { dispose: () => startupTabRecovery?.dispose() },
     gitBridge,
     tsBridge,
     manager,
@@ -89,6 +108,7 @@ export function activate(context: vscode.ExtensionContext): AntigravityExtension
         await tsBridge.stop();
         const s = await manager.restart();
         if (s.running && s.authority) {
+          beginTabRecovery(s.authority);
           gitBridge.start(s.authority);
           await tsBridge.start(s.authority);
         }
