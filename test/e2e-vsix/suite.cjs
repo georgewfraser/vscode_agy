@@ -702,13 +702,20 @@ function run() {
       }
     });
 
-    it('4. External agy session authority: discovers and continues a session created outside VS Code', async function () {
+    it('4. External agy session authority: respects showExternal filter and tags discovered sessions as external/antigravity', async function () {
       const { spawn } = require('node:child_process');
       const externalCodeword = `EXTERNAL_AGY_${Math.floor(1000 + Math.random() * 9000)}`;
 
       // Step 1: Create a real session directly via standalone `agy acp` (simulating agy CLI outside VS Code)
+      const agyArgs = ['acp'];
+      if (process.env.ANTIGRAVITY_APP_DATA_DIR) {
+        agyArgs.push('--app-data-dir', process.env.ANTIGRAVITY_APP_DATA_DIR);
+      }
+      if (process.env.ANTIGRAVITY_GEMINI_DIR) {
+        agyArgs.push('--gemini-dir', process.env.ANTIGRAVITY_GEMINI_DIR);
+      }
       const externalSessionId = await new Promise((resolve, reject) => {
-        const child = spawn('agy', ['acp'], { cwd: repoDir, stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn('agy', agyArgs, { cwd: repoDir, stdio: ['pipe', 'pipe', 'pipe'] });
         let buf = '';
         let nextId = 1;
         const pending = new Map();
@@ -767,24 +774,48 @@ function run() {
       try {
         await client.request('initialize', { protocolVersions: ['1.1.0'], clientId: 'e2e-authority-client' });
 
-        // Verify the external agy session appears in VS Code Agent Host's listSessions
+        // With showExternalSessions disabled (default 'none'), external agy sessions must stay hidden.
+        await client.request('dispatchAction', {
+          channel: 'ahp-root://',
+          clientSeq: 1,
+          action: {
+            type: 'root/configChanged',
+            config: { showExternalSessions: 'none' },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 500));
+        const hiddenList = await client.request('listSessions');
+        assert.equal(
+          (hiddenList?.items || []).some((s) => s.resource === expectedSessionUri),
+          false,
+          `Expected external agy session ${expectedSessionUri} to be hidden when showExternalSessions='none'`,
+        );
+
+        // Enable external sessions and verify the external agy session appears tagged as external/antigravity.
+        await client.request('dispatchAction', {
+          channel: 'ahp-root://',
+          clientSeq: 2,
+          action: {
+            type: 'root/configChanged',
+            config: { showExternalSessions: 'last7Days' },
+          },
+        });
+
         const listed = await waitFor(async () => {
           const res = await client.request('listSessions');
           return (res?.items || []).find((s) => s.resource === expectedSessionUri);
         }, 20_000, 400);
-        assert.ok(listed, `Expected external agy session ${expectedSessionUri} in listSessions`);
-        // Verify discovered agy sessions are first-class non-external vscode-application sessions
-        // so Agents View displays them by default without needing the Application filter toggle.
-        assert.notEqual(
-          listed._meta?.['vscode.session.external'],
+        assert.ok(listed, `Expected external agy session ${expectedSessionUri} in listSessions when showExternalSessions='last7Days'`);
+        assert.equal(
+          listed._meta?.['vscode.external'],
           true,
-          `Expected discovered agy session not to be marked external, got _meta=${JSON.stringify(listed._meta)}`,
+          `Expected discovered agy session to be marked vscode.external=true, got _meta=${JSON.stringify(listed._meta)}`,
         );
         const listedInitiator = listed._meta?.['vscode.session.initiator'];
         assert.equal(
           listedInitiator?.name,
-          'vscode',
-          `Expected discovered agy session initiator.name='vscode' for default Agents View visibility, got ${JSON.stringify(listedInitiator)}`,
+          'antigravity',
+          `Expected discovered agy session initiator.name='antigravity', got ${JSON.stringify(listedInitiator)}`,
         );
 
         // Subscribe to the discovered session & its default chat and verify transcript loaded from agy

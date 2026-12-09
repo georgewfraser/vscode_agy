@@ -50,9 +50,28 @@ async function main() {
   const userDataDir = path.join(tmpRoot, 'user-data');
   const extensionsDir = path.join(tmpRoot, 'extensions');
   const harnessDir = path.join(tmpRoot, 'harness');
+  const isolatedAppDataName = `agy-e2e-test-${process.pid}-${Date.now()}`;
+  const isolatedAppDataDir = path.join(os.homedir(), '.gemini', isolatedAppDataName);
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.mkdirSync(extensionsDir, { recursive: true });
   fs.mkdirSync(harnessDir, { recursive: true });
+  fs.mkdirSync(path.join(isolatedAppDataDir, 'cache'), { recursive: true });
+
+  // Copy auth + onboarding metadata (never conversations) into the isolated
+  // relative --app-data-dir so E2E runs stay fast and never pollute ~/.gemini/antigravity-cli.
+  const realCliDir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+  for (const rel of [
+    'antigravity-oauth-token',
+    'settings.json',
+    'installation_id',
+    path.join('cache', 'onboarding.json'),
+    path.join('cache', 'default_project_id.txt'),
+  ]) {
+    const src = path.join(realCliDir, rel);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(isolatedAppDataDir, rel));
+    }
+  }
 
   // Minimal dummy harness extension so local.vscode-antigravity-agent loads
   // 100% from the installed VSIX in `extensionsDir` (NOT extensionDevelopmentPath).
@@ -89,6 +108,7 @@ async function main() {
       extensionTestsEnv: {
         AGY_E2E_EXPECTED_EXT_DIR: installedExtDir,
         AGY_E2E_NODE_MODULES: path.join(repoRoot, 'node_modules'),
+        ANTIGRAVITY_APP_DATA_DIR: isolatedAppDataName,
       },
       launchArgs: [
         '--agents',
@@ -117,6 +137,7 @@ async function main() {
     throw err;
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(isolatedAppDataDir, { recursive: true, force: true });
   }
 }
 

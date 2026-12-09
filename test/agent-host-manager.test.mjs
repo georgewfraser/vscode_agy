@@ -12,6 +12,19 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+
+// Isolate agy acp state for all manager tests so unit runs never touch ~/.gemini/antigravity-cli.
+const isolatedUnitAppDataName = `agy-unit-test-${process.pid}-${Date.now()}`;
+const isolatedUnitAppDataDir = path.join(os.homedir(), '.gemini', isolatedUnitAppDataName);
+fs.mkdirSync(isolatedUnitAppDataDir, { recursive: true });
+process.env.ANTIGRAVITY_APP_DATA_DIR = isolatedUnitAppDataName;
+process.once('exit', () => {
+  try {
+    fs.rmSync(isolatedUnitAppDataDir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+});
 const serverEntryPoint = path.join(
   repoRoot,
   'out',
@@ -324,8 +337,8 @@ test('replaces an outdated running server when server-state.json matches an olde
   }
 });
 
-test('startup migration promotes legacy external Antigravity sessions to first-class vscode sessions', async () => {
-  const tmpStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-promote-ext-'));
+test('startup migration restores previously promoted restore sessions back to external/antigravity while preserving explicit VS Code sessions', async () => {
+  const tmpStorage = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-restore-ext-'));
   configuredPort = await getFreePort();
   const mgr1 = new AntigravityAgentHostManager(createMockContext(tmpStorage), createMockOutput([]));
   const mgr2 = new AntigravityAgentHostManager(createMockContext(tmpStorage), createMockOutput([]));
@@ -341,13 +354,13 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
     const dbPath = path.join(tmpStorage, 'agent-host-data', 'User', 'globalStorage', 'agent-host.db');
     assert.equal(fs.existsSync(dbPath), true, `Expected agent-host.db at ${dbPath}`);
 
-    const legacyId = 'legacy-ext-session-0001';
-    const legacyUri = `antigravity:/${legacyId}`;
+    const promotedId = 'promoted-ext-session-0001';
+    const promotedUri = `antigravity:/${promotedId}`;
     const explicitUri = 'ahp-session:/explicit-agents-window-0002';
     const now = Date.now();
-    const legacyPayload = JSON.stringify({
+    const promotedPayload = JSON.stringify({
       data: {
-        _meta: { 'vscode.session.initiator': { name: 'antigravity' } },
+        _meta: { 'vscode.session.external': false, 'vscode.session.initiator': { name: 'vscode' } },
         chats: [
           {
             archived: false,
@@ -399,12 +412,12 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
       db.prepare(
         `INSERT OR REPLACE INTO sessions_v2
           (session_uri, provider, start_time, external, registration_source, session_generation, source_revision, payload_version, payload_hash, verified, payload, is_chat_backing, modified_time)
-          VALUES (?, 'antigravity', ?, 1, 'discovery', 'gen-1', 1, 2, ?, 1, ?, 0, ?)`,
+          VALUES (?, 'antigravity', ?, 0, 'restore', 'gen-1', 1, 2, ?, 1, ?, 0, ?)`,
       ).run(
-        legacyUri,
+        promotedUri,
         now,
-        crypto.createHash('sha256').update(legacyPayload, 'utf8').digest('hex'),
-        legacyPayload,
+        crypto.createHash('sha256').update(promotedPayload, 'utf8').digest('hex'),
+        promotedPayload,
         now,
       );
       db.prepare(
@@ -421,35 +434,31 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
       db.prepare(
         `INSERT OR REPLACE INTO sessions
           (session_uri, provider, start_time, external, registration_source, modified_time)
-          VALUES (?, 'antigravity', ?, 1, 'discovery', ?)`,
-      ).run(legacyUri, now, now);
+          VALUES (?, 'antigravity', ?, 0, 'restore', ?)`,
+      ).run(promotedUri, now, now);
       db.prepare(
         `INSERT OR REPLACE INTO session_state_values (session_uri, key, value, revision)
-          VALUES (?, 'vscode.session.initiator', '{"name":"antigravity"}', 1)`,
-      ).run(legacyUri);
+          VALUES (?, 'vscode.session.initiator', '{"name":"vscode"}', 1)`,
+      ).run(promotedUri);
       db.prepare(
         `INSERT OR REPLACE INTO session_state_values (session_uri, key, value, revision)
           VALUES (?, 'vscode.session.initiator', '{"name":"vscode-agents-window","title":"VS Code Agents Window"}', 1)`,
       ).run(explicitUri);
       db.prepare(`INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)`).run(
-        `sessionStateLegacyMirror:${legacyUri}`,
+        `sessionStateLegacyMirror:${promotedUri}`,
         JSON.stringify({
           v: 2,
           entries: {
-            '["value","vscode.session.initiator"]': '{"name":"antigravity"}',
+            '["value","vscode.session.initiator"]': '{"name":"vscode"}',
             '["value","isArchived"]': 'true',
           },
         }),
-      );
-      db.prepare(`INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)`).run(
-        `sessionsV2Excluded:antigravity:antigravity:/old-stale-0003`,
-        JSON.stringify({ reason: 'staleExternal', fingerprint: '1234' }),
       );
     } finally {
       db.close();
     }
 
-    // Second boot must run promoteExternalAntigravitySessions() cleanly before AgentService initializes.
+    // Second boot must run restoreExternalAntigravitySessions() cleanly before AgentService initializes.
     const second = await mgr2.start();
     assert.equal(second.running, true);
     const secondPid = second.pid;
@@ -458,19 +467,19 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
 
     const checkDb = new DatabaseSync(dbPath);
     try {
-      const v2Legacy = checkDb
+      const v2Restored = checkDb
         .prepare(`SELECT external, registration_source, payload, payload_hash FROM sessions_v2 WHERE session_uri = ?`)
-        .get(legacyUri);
-      assert.equal(v2Legacy.external, 0);
-      assert.equal(v2Legacy.registration_source, 'restore');
+        .get(promotedUri);
+      assert.equal(v2Restored.external, 1);
+      assert.equal(v2Restored.registration_source, 'discovery');
       assert.equal(
-        crypto.createHash('sha256').update(v2Legacy.payload, 'utf8').digest('hex'),
-        v2Legacy.payload_hash,
+        crypto.createHash('sha256').update(v2Restored.payload, 'utf8').digest('hex'),
+        v2Restored.payload_hash,
         'Re-encoded payload_hash must match payload sha256',
       );
-      const parsedLegacy = JSON.parse(v2Legacy.payload);
-      assert.deepEqual(parsedLegacy.data._meta['vscode.session.initiator'], { name: 'vscode' });
-      assert.equal(parsedLegacy.data.isRead, true);
+      const parsedRestored = JSON.parse(v2Restored.payload);
+      assert.deepEqual(parsedRestored.data._meta['vscode.session.initiator'], { name: 'antigravity' });
+      assert.equal(parsedRestored.data.isRead, true);
 
       const v2Explicit = checkDb
         .prepare(`SELECT external, registration_source, payload FROM sessions_v2 WHERE session_uri = ?`)
@@ -482,16 +491,16 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
         title: 'VS Code Agents Window',
       });
 
-      const sessLegacy = checkDb
+      const sessRestored = checkDb
         .prepare(`SELECT external, registration_source FROM sessions WHERE session_uri = ?`)
-        .get(legacyUri);
-      assert.equal(sessLegacy.external, 0);
-      assert.equal(sessLegacy.registration_source, 'restore');
+        .get(promotedUri);
+      assert.equal(sessRestored.external, 1);
+      assert.equal(sessRestored.registration_source, 'discovery');
 
-      const stateLegacy = checkDb
+      const stateRestored = checkDb
         .prepare(`SELECT value FROM session_state_values WHERE session_uri = ? AND key = 'vscode.session.initiator'`)
-        .get(legacyUri);
-      assert.equal(stateLegacy.value, '{"name":"vscode"}');
+        .get(promotedUri);
+      assert.equal(stateRestored.value, '{"name":"antigravity"}');
 
       const stateExplicit = checkDb
         .prepare(`SELECT value FROM session_state_values WHERE session_uri = ? AND key = 'vscode.session.initiator'`)
@@ -500,15 +509,10 @@ test('startup migration promotes legacy external Antigravity sessions to first-c
 
       const mirrorRow = checkDb
         .prepare(`SELECT value FROM metadata WHERE key = ?`)
-        .get(`sessionStateLegacyMirror:${legacyUri}`);
+        .get(`sessionStateLegacyMirror:${promotedUri}`);
       const parsedMirror = JSON.parse(mirrorRow.value);
-      assert.equal(parsedMirror.entries['["value","vscode.session.initiator"]'], '{"name":"vscode"}');
+      assert.equal(parsedMirror.entries['["value","vscode.session.initiator"]'], '{"name":"antigravity"}');
       assert.equal(parsedMirror.entries['["value","isArchived"]'], 'true');
-
-      const staleRow = checkDb
-        .prepare(`SELECT value FROM metadata WHERE key = ?`)
-        .get(`sessionsV2Excluded:antigravity:antigravity:/old-stale-0003`);
-      assert.equal(staleRow, undefined, 'staleExternal exclusion should be cleared');
     } finally {
       checkDb.close();
     }
