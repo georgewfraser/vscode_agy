@@ -2,7 +2,7 @@
   "name": "vscode-antigravity-agent",
   "displayName": "Antigravity Agent",
   "description": "Runs Google Antigravity (`agy acp`) inside VS Code's native Agent Host runtime for the Agents Window.",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "publisher": "local",
   "repository": {
     "type": "git",
@@ -105,9 +105,10 @@
     "test:manager": "node --test test/agent-host-manager.test.mjs",
     "test:git": "node --test test/git-decoration-bridge.test.mjs",
     "test:prompt": "node --test test/prompt-context.test.mjs",
+    "test:bridge": "node --test test/client-tool-bridge.test.mjs",
     "test:e2e": "node test/e2e-vsix/run-e2e.mjs",
     "pretest": "npm run compile",
-    "test": "npm run test:installer && npm run test:manager && npm run test:git && npm run test:prompt && vscode-test"
+    "test": "npm run test:installer && npm run test:manager && npm run test:git && npm run test:prompt && npm run test:bridge && vscode-test"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

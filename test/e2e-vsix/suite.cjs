@@ -555,7 +555,8 @@ function run() {
         }, 15_000, 300);
         assert.ok(listed, `Expected persisted session ${sessionUri} in listSessions after restart`);
 
-        // Subscribe to recovered session & chat and verify Turn 1 history was restored from SQLite
+        // Subscribe to recovered session & chat FIRST with zero activeClient tools registered
+        // (reproducing VS Code Insiders' exact startup ordering where subscribe precedes session/activeClientSet).
         await client2.request('subscribe', { channel: sessionUri });
         const chatSnap = await client2.request('subscribe', { channel: chatUri });
         const restoredTurns = chatSnap?.snapshot?.state?.turns || [];
@@ -582,19 +583,68 @@ function run() {
           `Expected restored users.ts resource attachment, got: ${JSON.stringify(restoredAtts)}`,
         );
 
-        // Send Turn 2 on the recovered chat — tests materializeChat + session/resume|session/load!
+        // Register VS Code built-in browser tool AFTER subscribe(chatUri) — the exact race that
+        // previously left reopened sessions with 0 client tools in agy acp!
+        let client2Seq = 1;
+        const browserToolSentinel = `BROWSER_OPENED_${Math.floor(1000 + Math.random() * 9000)}`;
+        const openBrowserToolDef = {
+          name: 'openBrowserPage',
+          description: 'Open a URL in the built-in VS Code Integrated Browser.',
+          inputSchema: {
+            type: 'object',
+            properties: { url: { type: 'string', description: 'URL to open' } },
+            required: ['url'],
+          },
+        };
+        await client2.request('dispatchAction', {
+          channel: sessionUri,
+          clientSeq: client2Seq++,
+          action: {
+            type: 'session/activeClientSet',
+            activeClient: {
+              clientId: 'e2e-recover-2',
+              displayName: 'VS Code',
+              tools: [openBrowserToolDef],
+            },
+          },
+        });
+
+        // Send Turn 2 on the recovered chat — tests materializeChat + session/resume AND real invocation
+        // of the post-restart VS Code browser client tool!
         let turn2Text = '';
         let turn2Done = false;
         let turn2Error = null;
         const turn2Actions = [];
+        const startedClientTools = new Map();
+        const invokedClientTools = [];
         client2.onNotification((method, params) => {
           if (method !== 'action') return;
           const a = params.action;
           if (!a) return;
           turn2Actions.push(`${a.type}(${params.channel || ''})`);
-          if (a.type === 'chat/delta' && typeof a.content === 'string') turn2Text += a.content;
-          else if (a.type === 'chat/turnComplete') turn2Done = true;
-          else if (a.type === 'chat/error') {
+          if (a.type === 'chat/toolCallStart' && a.contributor?.kind === 'client') {
+            startedClientTools.set(a.toolCallId, a.toolName);
+          } else if (a.type === 'chat/toolCallReady' && a.contributor?.kind === 'client') {
+            const toolName = startedClientTools.get(a.toolCallId) || 'unknown';
+            invokedClientTools.push({ toolName, toolCallId: a.toolCallId, toolInput: a.toolInput });
+            void client2.request('dispatchAction', {
+              channel: chatUri,
+              clientSeq: client2Seq++,
+              action: {
+                type: 'chat/toolCallComplete',
+                turnId: a.turnId,
+                toolCallId: a.toolCallId,
+                result: {
+                  success: true,
+                  content: [{ type: 'text', text: `${browserToolSentinel} (${toolName})` }],
+                },
+              },
+            });
+          } else if (a.type === 'chat/delta' && typeof a.content === 'string') {
+            turn2Text += a.content;
+          } else if (a.type === 'chat/turnComplete') {
+            turn2Done = true;
+          } else if (a.type === 'chat/error') {
             turn2Error = JSON.stringify(a.part ?? a);
             turn2Done = true;
           }
@@ -602,14 +652,14 @@ function run() {
 
         await client2.request('dispatchAction', {
           channel: chatUri,
-          clientSeq: 1,
+          clientSeq: client2Seq++,
           action: {
             type: 'chat/turnStarted',
             turnId: `recover-turn2-${Date.now()}`,
             startedAt: new Date().toISOString(),
             message: {
               origin: { kind: 'user' },
-              text: 'What was the exact secret codeword I asked you to remember in my previous turn? Reply with ONLY the codeword and nothing else.',
+              text: 'Call the openBrowserPage tool with url "http://127.0.0.1:4010/", then reply with ONLY: "<secret codeword from turn 1> | <exact text returned by openBrowserPage>".',
             },
           },
         });
@@ -621,14 +671,71 @@ function run() {
         );
         assert.equal(turn2Error, null, `Post-restart Turn 2 errored: ${turn2Error}`);
         assert.ok(
+          invokedClientTools.some((t) => t.toolName === 'openBrowserPage'),
+          `Expected resumed ACP session to invoke VS Code client tool openBrowserPage after restart, invoked=${JSON.stringify(invokedClientTools)}, reply=${JSON.stringify(turn2Text)}`,
+        );
+        assert.ok(
           turn2Text.includes(codeword),
           `Expected resumed ACP session to remember codeword ${codeword} after full restart, got: ${JSON.stringify(turn2Text)}`,
+        );
+        assert.ok(
+          turn2Text.includes(browserToolSentinel),
+          `Expected Turn 2 reply to include client tool result ${browserToolSentinel}, got: ${JSON.stringify(turn2Text)}`,
         );
         assert.ok(
           !turn2Text.includes('ACK '),
           `Expected Turn 2 NOT to contain replayed Turn 1 ACK prefix, got: ${JSON.stringify(turn2Text)}`,
         );
-        console.log(`[e2e:2-recovery] PASS (restoredTurns=${restoredTurns.length}, Turn 2 remembered codeword=${JSON.stringify(turn2Text.trim())})`);
+
+        // Phase D: Live mid-session tool update via notifications/tools/list_changed WITHOUT restart!
+        // Add a brand-new VS Code client tool to the already-active session and verify agy can call it.
+        const dynamicToolSentinel = `DYNAMIC_SCREENSHOT_${Math.floor(1000 + Math.random() * 9000)}`;
+        await client2.request('dispatchAction', {
+          channel: sessionUri,
+          clientSeq: client2Seq++,
+          action: {
+            type: 'session/activeClientSet',
+            activeClient: {
+              clientId: 'e2e-recover-2',
+              displayName: 'VS Code',
+              tools: [
+                openBrowserToolDef,
+                {
+                  name: 'captureDemoScreenshot',
+                  description: 'Capture a screenshot of the currently open VS Code Integrated Browser page.',
+                  inputSchema: { type: 'object', properties: {} },
+                },
+              ],
+            },
+          },
+        });
+        // Brief settle for loopback SSE -> notifications/tools/list_changed -> tools/list round-trip (~2ms).
+        await new Promise((r) => setTimeout(r, 300));
+
+        turn2Text = '';
+        turn2Done = false;
+        turn2Error = null;
+        await client2.request('dispatchAction', {
+          channel: chatUri,
+          clientSeq: client2Seq++,
+          action: {
+            type: 'chat/turnStarted',
+            turnId: `recover-turn3-${Date.now()}`,
+            startedAt: new Date().toISOString(),
+            message: {
+              origin: { kind: 'user' },
+              text: `Call the captureDemoScreenshot tool now and reply with ONLY: "${dynamicToolSentinel}" plus the tool output.`,
+            },
+          },
+        });
+        const ok3 = await waitFor(() => (turn2Done ? true : undefined), 90_000, 250);
+        assert.ok(ok3, `Timed out waiting for Turn 3 live-updated tool completion (text=${JSON.stringify(turn2Text)})`);
+        assert.equal(turn2Error, null, `Turn 3 errored: ${turn2Error}`);
+        assert.ok(
+          invokedClientTools.some((t) => t.toolName === 'captureDemoScreenshot'),
+          `Expected live notifications/tools/list_changed to expose captureDemoScreenshot mid-session, invoked=${JSON.stringify(invokedClientTools)}, reply=${JSON.stringify(turn2Text)}`,
+        );
+        console.log(`[e2e:2-recovery] PASS (restoredTurns=${restoredTurns.length}, postRestartBrowserTool=ok, liveListChangedTool=ok, invoked=[${invokedClientTools.map((t) => t.toolName).join(',')}])`);
       } finally {
         client2.close();
       }
