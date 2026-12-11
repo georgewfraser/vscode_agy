@@ -538,3 +538,77 @@ test('QuickDiffProvider serves HEAD baseline for tracked/renamed files, skips un
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('_scheduleRepoRefresh queues a follow-up refresh when a git status run is already in flight', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-inflight-'));
+  const authority = '127.0.0.1__48732';
+  const bridge = new AntigravityGitDecorationBridge({ appendLine() {} });
+
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    const trackedPath = path.join(dir, 'src', 'text_input.ts');
+    fs.writeFileSync(trackedPath, 'export const v = 1;\n');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    bridge.start(authority);
+    assert.equal(
+      await bridge.provideFileDecoration(makeAgentHostUri(trackedPath, authority), token),
+      undefined,
+    );
+
+    const repo = [...bridge._repos.values()][0];
+    assert.ok(repo, 'Expected tracked repo');
+
+    // Simulate an older git status refresh currently in flight while a debounced watcher event arrives.
+    let resolveInFlight;
+    const inFlight = new Promise((resolve) => {
+      resolveInFlight = resolve;
+    });
+    repo.refreshPromise = inFlight;
+
+    bridge._scheduleRepoRefresh(repo, true);
+    bridge._scheduleRepoRefresh(repo, false);
+
+    // Wait past WATCH_DEBOUNCE_MS (100ms) so the debounced timer runs while inFlight is still pending.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(repo.refreshPending, true, 'Expected scheduled refresh to queue follow-up while refresh is in flight');
+    assert.equal(repo.pendingClearIgnoreCache, true, 'Expected earlier clearIgnoreCache=true to be preserved across debounce');
+
+    // Clear the synthetic promise and verify real _refreshRepo.finally() automatically drains a queued follow-up.
+    repo.refreshPromise = undefined;
+    repo.refreshPending = false;
+    repo.pendingClearIgnoreCache = false;
+    resolveInFlight(repo.snapshot);
+
+    let changeEvents = 0;
+    const changed = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        sub.dispose();
+        reject(new Error('Timed out waiting for follow-up refresh to fire onDidChangeFileDecorations'));
+      }, 2_000);
+      const sub = bridge.onDidChangeFileDecorations(() => {
+        changeEvents++;
+        clearTimeout(timer);
+        sub.dispose();
+        resolve(true);
+      });
+    });
+
+    const firstRun = bridge._refreshRepo(repo, false);
+    fs.writeFileSync(trackedPath, 'export const v = 2;\n');
+    const followUp = bridge._refreshRepo(repo, false, true);
+    await Promise.all([firstRun, followUp, changed]);
+
+    assert.equal(changeEvents, 1);
+    const modDec = await bridge.provideFileDecoration(makeAgentHostUri(trackedPath, authority), token);
+    assert.equal(modDec?.badge, 'M');
+    assert.equal(modDec?.color?.id, 'gitDecoration.modifiedResourceForeground');
+  } finally {
+    bridge.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

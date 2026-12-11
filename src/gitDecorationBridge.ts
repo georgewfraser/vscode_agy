@@ -435,6 +435,7 @@ interface TrackedRepo {
   refreshPromise: Promise<RepoStatusSnapshot> | undefined;
   refreshPending: boolean;
   pendingClearIgnoreCache: boolean;
+  debounceClearIgnoreCache: boolean;
   lastRefreshStartedAt: number;
   lastRefreshedAt: number;
   gitWatcher: fs.FSWatcher | undefined;
@@ -539,7 +540,7 @@ export class AntigravityGitDecorationBridge
       }),
       vscode.window.onDidChangeWindowState((state) => {
         if (state.focused) {
-          void this.refreshAll(false);
+          void this.refreshAll(false, true);
         }
       }),
     );
@@ -606,12 +607,14 @@ export class AntigravityGitDecorationBridge
     this._authorityLower = undefined;
   }
 
-  async refreshAll(clearIgnoreCache = false): Promise<void> {
+  async refreshAll(clearIgnoreCache = false, queueFollowUpIfInFlight = false): Promise<void> {
     if (this._disposed || !this._authority) {
       return;
     }
     const repos = [...this._repos.values()];
-    await Promise.all(repos.map((repo) => this._refreshRepo(repo, clearIgnoreCache)));
+    await Promise.all(
+      repos.map((repo) => this._refreshRepo(repo, clearIgnoreCache, queueFollowUpIfInFlight)),
+    );
   }
 
   async provideFileDecoration(
@@ -856,6 +859,7 @@ export class AntigravityGitDecorationBridge
         refreshPromise: undefined,
         refreshPending: false,
         pendingClearIgnoreCache: false,
+        debounceClearIgnoreCache: false,
         lastRefreshStartedAt: 0,
         lastRefreshedAt: 0,
         gitWatcher: undefined,
@@ -979,13 +983,16 @@ export class AntigravityGitDecorationBridge
   private _scheduleRepoRefresh(repo: TrackedRepo, clearIgnoreCache: boolean): void {
     if (clearIgnoreCache) {
       repo.ignoredCache.clear();
+      repo.debounceClearIgnoreCache = true;
     }
     if (repo.debounceTimer) {
       clearTimeout(repo.debounceTimer);
     }
     repo.debounceTimer = setTimeout(() => {
       repo.debounceTimer = undefined;
-      void this._refreshRepo(repo, clearIgnoreCache);
+      const nextClearIgnore = repo.debounceClearIgnoreCache;
+      repo.debounceClearIgnoreCache = false;
+      void this._refreshRepo(repo, nextClearIgnore, true);
     }, WATCH_DEBOUNCE_MS);
     repo.debounceTimer.unref?.();
   }
