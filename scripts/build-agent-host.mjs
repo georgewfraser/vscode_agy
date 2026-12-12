@@ -1,18 +1,18 @@
 import * as esbuild from 'esbuild';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  AGENT_HOST_OVERLAY_SRC,
+  REPO_ROOT as repoRoot,
+  createVscodeSourceOverlayPlugin,
+  ensureVscodeSourceRoot,
+} from './vscode-source.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
-const vscodeRoot = path.resolve(process.env.VSCODE_SOURCE_ROOT ?? path.join(repoRoot, '..', 'vscode'));
+const vscodeRoot = ensureVscodeSourceRoot();
+const vscodeSrcDir = path.join(vscodeRoot, 'src');
 const outBase = path.join(repoRoot, 'out', 'agent-host');
 const nodeOutDir = path.join(outBase, 'vs', 'platform', 'agentHost', 'node');
-
-if (!fs.existsSync(path.join(vscodeRoot, 'src', 'vs', 'platform', 'agentHost', 'node', 'antigravityAgentHostServerMain.ts'))) {
-  console.error(`Expected VS Code fork at ${vscodeRoot} with antigravityAgentHostServerMain.ts`);
-  process.exit(1);
-}
+const overlayPlugin = createVscodeSourceOverlayPlugin(AGENT_HOST_OVERLAY_SRC, vscodeSrcDir);
 
 const SQLITE3_SHIM = `
 import * as fs from 'node:fs';
@@ -445,7 +445,7 @@ async function buildAll() {
     },
     nodePaths: [path.join(repoRoot, 'node_modules')],
     external: OPTIONAL_EXTERNALS,
-    plugins: [shimsPlugin, throttlerPatchPlugin],
+    plugins: [overlayPlugin, shimsPlugin, throttlerPatchPlugin],
     banner,
     logLevel: 'info',
   };
@@ -453,22 +453,22 @@ async function buildAll() {
   await Promise.all([
     esbuild.build({
       ...sharedOptions,
-      entryPoints: [path.join(vscodeRoot, 'src', 'vs', 'platform', 'agentHost', 'node', 'antigravityAgentHostServerMain.ts')],
+      entryPoints: [path.join(AGENT_HOST_OVERLAY_SRC, 'vs', 'platform', 'agentHost', 'node', 'antigravityAgentHostServerMain.ts')],
       outfile: path.join(nodeOutDir, 'antigravityAgentHostServerMain.js'),
     }),
     esbuild.build({
       ...sharedOptions,
-      entryPoints: [path.join(vscodeRoot, 'src', 'vs', 'platform', 'agentHost', 'node', 'diffWorkerMain.ts')],
+      entryPoints: [path.join(vscodeSrcDir, 'vs', 'platform', 'agentHost', 'node', 'diffWorkerMain.ts')],
       outfile: path.join(nodeOutDir, 'diffWorkerMain.js'),
     }),
     esbuild.build({
       ...sharedOptions,
-      entryPoints: [path.join(vscodeRoot, 'src', 'vs', 'platform', 'agentHost', 'node', 'antigravity', 'antigravityMcpBridge.ts')],
+      entryPoints: [path.join(AGENT_HOST_OVERLAY_SRC, 'vs', 'platform', 'agentHost', 'node', 'antigravity', 'antigravityMcpBridge.ts')],
       outfile: path.join(nodeOutDir, 'antigravityMcpBridge.js'),
     }),
     esbuild.build({
       ...sharedOptions,
-      entryPoints: [path.join(vscodeRoot, 'src', 'vs', 'platform', 'files', 'node', 'watcher', 'watcherMain.ts')],
+      entryPoints: [path.join(vscodeSrcDir, 'vs', 'platform', 'files', 'node', 'watcher', 'watcherMain.ts')],
       outfile: path.join(watcherOutDir, 'watcherMain.js'),
     }),
   ]);

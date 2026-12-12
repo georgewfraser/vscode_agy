@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
+import {
+  AGENT_HOST_OVERLAY_SRC,
+  createVscodeSourceOverlayPlugin,
+  ensureVscodeSourceRoot,
+} from '../scripts/vscode-source.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
-const vscodeRoot = path.resolve(process.env.VSCODE_SOURCE_ROOT ?? path.join(repoRoot, '..', 'vscode'));
+const vscodeRoot = ensureVscodeSourceRoot();
+const vscodeSrcDir = path.join(vscodeRoot, 'src');
+const overlayPlugin = createVscodeSourceOverlayPlugin(AGENT_HOST_OVERLAY_SRC, vscodeSrcDir);
 const promptContextEntry = path.join(
-  vscodeRoot,
-  'src',
+  AGENT_HOST_OVERLAY_SRC,
   'vs',
   'platform',
   'agentHost',
@@ -17,7 +20,7 @@ const promptContextEntry = path.join(
   'antigravity',
   'antigravityPromptContext.ts',
 );
-const uriEntry = path.join(vscodeRoot, 'src', 'vs', 'base', 'common', 'uri.ts');
+const uriEntry = path.join(vscodeSrcDir, 'vs', 'base', 'common', 'uri.ts');
 
 async function loadBundledModule(entryPoint) {
   const result = await esbuild.build({
@@ -27,6 +30,7 @@ async function loadBundledModule(entryPoint) {
     format: 'esm',
     platform: 'node',
     target: 'node22',
+    plugins: [overlayPlugin],
     logLevel: 'silent',
   });
   const code = result.outputFiles[0].text;

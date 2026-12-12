@@ -5,9 +5,10 @@ Runs **Google Antigravity** (`agy acp`) inside **VS Code Insiders' native Agents
 ## Prerequisites
 
 - **VS Code Insiders** (`1.145.0` or later)
-- **Node.js** `22+` and `npm`
+- **Node.js** `22+`, `npm`, and `git`
 - **Antigravity CLI (`agy`)** installed and signed in (auto-discovered at `~/.gemini/bin/agy` or on `PATH`; override via `antigravityAgent.cliExecutable`)
-- **Sibling VS Code source checkout** at `../vscode` (or set `VSCODE_SOURCE_ROOT`) on branch `antigravity-agent-host` when building from source
+
+No separate VS Code fork is required — `npm run compile` automatically fetches a pinned sparse checkout of upstream `microsoft/vscode` into `.cache/vscode-src` on first build (or set `VSCODE_SOURCE_ROOT` to reuse an existing checkout).
 
 ## Run in Development Mode
 
@@ -53,7 +54,8 @@ npm run package:vsix
 
 ## Architecture
 
-- [scripts/build-agent-host.mjs](scripts/build-agent-host.mjs) — Bundles VS Code's `antigravityAgentHostServerMain`, `diffWorkerMain`, `antigravityMcpBridge`, and `watcherMain` from `../vscode` into `out/agent-host/` using zero-native-addon Node shims (`node:sqlite`, `fs.watch`).
+- [agent-host/src/vs/platform/agentHost/node/](agent-host/src/vs/platform/agentHost/node/) — Antigravity's `IAgent` implementation (`antigravityAgent.ts`), ACP stdio client, client-tool MCP bridge, prompt context builder, and standalone AHP server entrypoint.
+- [scripts/build-agent-host.mjs](scripts/build-agent-host.mjs) & [scripts/vscode-source.mjs](scripts/vscode-source.mjs) — Auto-fetches the pinned upstream `microsoft/vscode` Agent Host runtime into `.cache/vscode-src` and bundles `antigravityAgentHostServerMain`, `diffWorkerMain`, `antigravityMcpBridge`, and `watcherMain` into `out/agent-host/` using zero-native-addon Node shims (`node:sqlite`, `fs.watch`).
 - [src/agentHostManager.ts](src/agentHostManager.ts) — Spawns/reuses the local AHP server and registers it via `vscode.chat.registerRemoteAgentHost`.
 - [src/typescriptBridge.ts](src/typescriptBridge.ts) — Companion TypeScript LSP client for `vscode-agent-host://` with command namespacing and built-in TS dedup plugin coordination.
 - [ts-plugin/antigravity-ts-dedup-plugin/index.js](ts-plugin/antigravity-ts-dedup-plugin/index.js) — Official TypeScript Server Plugin suppressing overlapping single-file fallback results strictly for our host authority.

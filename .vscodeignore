@@ -1,9 +1,11 @@
 .git/**
 .gitignore
+.cache/**
 .vscode/**
 .vscode-dev/**
 .vscode-test/**
 .vscode-test.mjs
+agent-host/**
 reference/**
 scripts/**
 src/**

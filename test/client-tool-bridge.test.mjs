@@ -3,15 +3,19 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
+import {
+  AGENT_HOST_OVERLAY_SRC,
+  REPO_ROOT as repoRoot,
+  createVscodeSourceOverlayPlugin,
+  ensureVscodeSourceRoot,
+} from '../scripts/vscode-source.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
-const vscodeRoot = path.resolve(process.env.VSCODE_SOURCE_ROOT ?? path.join(repoRoot, '..', 'vscode'));
+const vscodeRoot = ensureVscodeSourceRoot();
+const vscodeSrcDir = path.join(vscodeRoot, 'src');
+const overlayPlugin = createVscodeSourceOverlayPlugin(AGENT_HOST_OVERLAY_SRC, vscodeSrcDir);
 const bridgeSource = path.join(
-  vscodeRoot,
-  'src',
+  AGENT_HOST_OVERLAY_SRC,
   'vs',
   'platform',
   'agentHost',
@@ -38,6 +42,7 @@ async function loadBundledModule(entryPoint) {
     format: 'esm',
     platform: 'node',
     target: 'node22',
+    plugins: [overlayPlugin],
     logLevel: 'silent',
   });
   const code = result.outputFiles[0].text;
